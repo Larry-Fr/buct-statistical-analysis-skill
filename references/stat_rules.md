@@ -1,6 +1,6 @@
-# 统计方法路由、效应量、图表选择与异常降级速查
+# 统计方法路由、回归与双层校正、SQLite 规范及边界退化速查
 
-## 一、研究设计与假设检验路由表
+## 一、研究设计与假设检验路由表（13 类方法）
 
 | 研究设计 | 假设检查结果 | 推荐推断方法 | 匹配效应量 | 95% CI 方法 | 多重比较校正 | 推荐图表与误差棒口径 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -9,21 +9,49 @@
 | **两组独立连续** | 非正态或含强异常值 | Mann-Whitney U 检验 | Rank-biserial $r$ | Hodges-Lehmann 中位数差 95% CI | 多指标时 Holm / BH-FDR | 箱线图+散点（中位数与 IQR，禁单独柱状图） |
 | **两组配对连续** | 差值正态 | 配对 t 检验 | Cohen's $d_z$ | 差值均数 95% CI | 多指标时 Holm / BH-FDR | 配对连线图 / 差值分布图 |
 | **两组配对连续** | 差值非正态 | Wilcoxon 符号秩检验 | Matched-pairs rank-biserial $r$ | 伪中位数 95% CI | 多指标时 Holm / BH-FDR | 配对连线图 + 差值箱线图 |
-| **≥3 组独立连续** | 正态 + 方差齐性 | 单因素 ANOVA | $\omega^2$（偏 $\eta^2$ 辅助） | $\omega^2$ / 两两均值差 95% CI | Tukey HSD（全两两）或 Holm | 分组箱线图+散点（标明组间校正 p） |
-| **≥3 组独立连续** | 正态 + 方差不齐 | Welch ANOVA | $\omega^2$ / 调节后解释率 | Games-Howell 95% CI | Games-Howell | 分组箱线图+散点 |
+| **≥3 组独立连续** | 正态 + 方差齐性 | 单因素 ANOVA | $\omega^2$（偏 $\eta^2$ 辅助） | $\omega^2$ / 两两均值差 95% CI | Tukey HSD（回退 Holm） | 分组箱线图+散点（标明组间校正 p） |
+| **≥3 组独立连续** | 正态 + 方差不齐 | Welch ANOVA | $\omega^2$ / 调节后解释率 | Games-Howell 95% CI | Games-Howell（回退 Welch+Holm） | 分组箱线图+散点 |
 | **≥3 组独立连续** | 非正态 | Kruskal-Wallis H 检验 | $\epsilon^2$（或 $\eta_H^2$） | Bootstrap 95% CI | Dunn 检验 + Holm / BH-FDR | 分组箱线图+散点（标明中位数/IQR） |
 | **分类变量关联** | 期望频数 ≥5（≥80% 格） | Pearson $\chi^2$ 检验 | Cramér's $V$（2×2 报 OR） | OR / $V$ 95% CI | 逐对卡方 + Holm / BH-FDR | 堆叠百分比柱状图（标明各格 n） |
-| **分类变量关联** | 期望频数 <5 | Fisher 精确检验 | Odds Ratio / Cramér's $V$ | 精确 / Bootstrap 95% CI | Holm / BH-FDR | 堆叠百分比柱状图（标明 n） |
+| **分类变量关联** | 期望频数 <5 | Fisher 精确检验 | Odds Ratio / Cramér's $V$ | 精确 / Haldane-Anscombe 95% CI | Holm / BH-FDR | 堆叠百分比柱状图（标明 n） |
 | **两连续变量相关** | 双变量正态无极端异常 | Pearson $r$ | $r$ / $r^2$ | Fisher z 变换 95% CI | 多对相关时 BH-FDR / Holm | 散点图 + 线性拟合带（95% CI 带） |
 | **两连续/有序变量** | 非正态或单调非线性 | Spearman $\rho$ / Kendall $\tau$ | $\rho$ / $\tau$ | Fisher z / Bootstrap 95% CI | 多对相关时 BH-FDR / Holm | 散点图 + 平滑趋势线（注明单调关系） |
+| **多自变量预测连续结局** | VIF < 10、残差近似正态且同方差、$n > p+1$ | OLS 多元线性回归（整体 $F$ + 偏 $t$ 检验） | $R^2$ / 调整 $R^2$ / 标准化 $\beta$ | 回归系数 $t$ 分布 95% CI | 多变量/多模型时 BH-FDR 或 Holm | 预测值-实测值散点图 / 残差诊断图 / 系数森林图（标 95% CI） |
+
+### 相关性与 OLS 回归补充规则
+- **Pearson / Spearman 边界**：双变量显著偏态、存在单调非线性或强异常值时从 Pearson 退回 Spearman $\rho$；当 $n \le 3$（Fisher-z 分母 $\sqrt{n-3}$ 无意义）或 $|r| \to 1$ 时必须执行边界钳位（如 $|r| \le 1 - 10^{-12}$），严禁因 `atanh` 溢出产生 `Inf`/`NaN`。
+- **OLS 多元回归与 VIF 诊断**：必须同步报告 $R^2$、调整 $R^2$（Adjusted $R^2$）、整体 $F$ 检验（$df_1 = p, df_2 = n - p - 1$）、各变量 $\text{VIF}_j = 1 / (1 - R_j^2)$ 及残差正态性/同方差性检查（如残差散点对比或 Shapiro/JB 检验）。若 $\text{VIF} \ge 10$ 必须触发共线性警示；若 $R_j^2 \ge 1 - 10^{-12}$、矩阵秩亏或特征零方差，令 `vif = null` 并标记 `collinear: true`，安全处理不可逆情况。
 
 ---
 
-## 二、6 类边界退化触发条件与处置
+## 二、双层多重比较校正规范
+
+1. **第一层：组内两两事后比较（Within-Endpoint Pairwise）**
+   - 当 ≥3 组 Omnibus 检验显著（或研究方案预先指定组间两两比较）时，对同一指标内的 $\binom{k}{2}$ 组配对统一实施校正：
+     - 方差齐 + 正态（One-way ANOVA）→ 优先 `Tukey HSD`；若缺少 `studentized_range`（含纯标准库回退）则退回合并方差两两 $t$ + `Holm-Bonferroni`，并在 `method`/`fallback_note` 诚实标注实际回退方法，严禁伪称 Tukey 精确值。
+     - 方差不齐 + 正态（Welch ANOVA）→ 优先 `Games-Howell`；回退为 Welch 两两 $t$ + `Holm-Bonferroni` 并诚实标注。
+     - 非正态（Kruskal-Wallis）→ `Dunn` 检验 + `Holm` / `BH-FDR`（回退 Mann-Whitney U + `Holm` 并诚实标注）。
+2. **第二层：跨指标/跨结局族间校正（Cross-Endpoint Family-Wise）**
+   - 当同一数据集同时检验多个结局变量、多对相关性或多项主假设时，对跨指标主检验 $p$ 值族统一施加 **Benjamini-Hochberg FDR (`BH-FDR`)** 或 **Holm-Bonferroni** 校正，严格保持单调性与 $0 \le p \le p_{\text{adj}} \le 1$；禁止仅凭未校正的原始 $p < 0.05$ 报喜。
+
+---
+
+## 三、SQLite 多表、存储亲和性与主键去重规范
+
+1. **存储亲和性错位（Type Affinity Mismatch）**：SQLite 允许 `TEXT` 列存放数值或带单位字符串（如 `"12.5 mg/L"`），也允许 `REAL`/`INTEGER` 列混入文本缺失符（如 `"ND"`、`"-999"`）。探底与解析时应忽略 `VIEW` 与无声明类型列，对基础表逐列核查真实值分布；可唯一换算的文本数值须做可逆提取并在 `change_records` 留痕，不可换算的混合单位禁止猜测倍率。
+2. **多表 `JOIN` 与单表卫生对齐**：面对含字典/元数据辅表（表名含 `dict`、`dictionary`、`metadata`、`glossary`、`lookup`）的 SQLite 库，须识别业务主分析表并精确填入 `data_hygiene.table_name`；若采用跨表 `JOIN` 或条件筛选，必须在 `reproducibility.sql_queries` 写出实际 SQL 并填写 `data_hygiene.filter_rule`，确保 `n_raw` 与查询口径可审计。
+3. **主键/ID 列排除去重（PK Exclusion）**：去重分析必须排除 SQLite `pk=True` 主键列以及 `id`、`*_id` 代理键列（若排除后剩余 0 个非 ID 业务列则跳过并记 `None`），单独报告 `non_id_duplicate_rows`，防止自增主键掩盖真实重复实验样本。
+
+---
+
+## 四、9 类边界退化触发条件与处置（严禁输出 `NaN` / `Inf`）
 
 1. **样本量不足（某组 `n < 3`）**：禁止执行正态性与参数检验；仅输出描述统计（`n`、中位数、极值）并置 `status="partial"`，在 `limits` 中说明统计效能不足。
-2. **组内或全列方差为零（`min == max`）**：禁止对零方差列做 t 检验/ANOVA/相关性（分母为 0 会产生 `NaN`）；跳过该列推断并在 `limits` 中显式记录。
-3. **缺失比例过高（`missing_rate >= 0.5`）**：不删库也不插补；保留完整样本计算的同时在 `uncertainty` 中警告高缺失可能引入选择偏倚。
-4. **字段单位未定义或混合单位无法唯一换算**：如 SQLite 字段混杂 `"12 mg"` 与 `"1500"` 且无字典说明时，禁止猜倍率，保留原始值并在 `uncertainty` 中列出待人工确认字段。
+2. **组内或全列方差为零（`min == max` / `sd == 0`）**：禁止对零方差列做 t 检验、ANOVA、相关性或归入 OLS 设计矩阵；跳过该列推断并在 `limits` 中显式记录。
+3. **缺失比例过高（`missing_rate >= 0.5`）**：不删库也不插补（严禁 `fill_zero`）；保留可用样本计算并在 `uncertainty` 中警告高缺失可能引入选择偏倚。
+4. **字段单位未定义或混合单位无法唯一换算**：如混杂 `"12 mg"` 与 `"1500"` 且无字典说明时，禁止猜倍率，保留原始值并在 `uncertainty` 中列出待人工确认字段。
 5. **SQLite 损坏或必需表缺失**：立即置 `status="needs_review"`，记录具体 `sqlite3.Error` 或缺失表名，禁止调用内置数据集或编造数字替代。
-6. **多重比较与敏感性分歧**：当原始 p < 0.05 但校正后 `p_adj >= 0.05`，或去异常值前后结论反转时，必须在 `analysis_report.md` 明确提示结论对校正/异常值敏感，不得单报未校正显著结果。
+6. **多重共线性或回归秩亏（`VIF >= 10` / $n \le p+1$ / 秩亏）**：当 `VIF >= 10` 时在 `uncertainty` 与报告中警示系数估计不稳定；当 $n \le p+1$ 或 $R_j^2 \ge 1 - 10^{-12}$ 时禁止强行求逆，标记 `collinear: true` 并降级处理。
+7. **列联表小期望频数或零边际总和**：`2×2` 任一格期望 `< 5` 切换 Fisher 精确检验，含 `0` 单元格计算 OR 时启用 Haldane-Anscombe `+0.5` 校正并标注；$R \times C$ 存在期望 `< 5` 时在 `note` 显式警示；遇零边际总和直接拦截返回安全限制，避免除零。
+8. **相关系数数值边界（$n \le 3$ 或 $|r| \to 1$）**：对 $|r|$ 执行钳位后计算 Fisher-z 置信区间，样本不足时跳过 CI 并记录限制，绝不返回 `NaN`/`Inf`。
+9. **多重比较与敏感性分歧**：当原始 `p < 0.05` 但校正后 `p_adj >= 0.05`，或去异常值前后结论反转时，必须在 `analysis_report.md` 明确提示结论对校正/异常值敏感，不得单报未校正显著结果。
