@@ -17,7 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from data_probe import (  # noqa: E402
     URL_RE, classify_role, collect_case_files, detect_scientific_env, find_schema_pollution,
-    is_finite_number, load_json_sig, parse_output_contract, probe_any_table, probe_encoding,
+    is_finite_number, key_words, load_json_sig, parse_output_contract, probe_any_table, probe_encoding,
 )
 
 EXCLUDED_KEYS = {"case_id", "status", "limits", "uncertainty", "warnings", "errors", "notes", "logs", "sources", "analysis_summary", "change_records", "change_log", "data_hygiene", "reproducibility", "table_name", "reproducible_command", "sql_queries"}
@@ -26,7 +26,7 @@ AUX_TABLE_HINTS = ("dict", "dictionary", "metadata", "glossary", "lookup", "code
 ARTIFACT_EXTS = {".csv", ".tsv", ".json", ".jsonl", ".md", ".txt", ".py", ".png", ".pdf", ".svg"}
 VALID_STATUSES = {"success", "partial", "needs_review"}
 STATS_KEYS = ("statistical_results", "stats_results", "analysis_results", "results_file", "stats_file", "stats_json")
-REPORT_KEYS = ("analysis_report", "report", "interpretation_report", "report_file", "report_md")
+STAT_FIELDS = {"hypothesis_tests", "descriptive_stats", "data_hygiene", "regression_models"}
 SECRET_RES = (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"), re.compile(r"\bAKIA[0-9A-Z]{16}\b"))
 YAML_SECRET_RE = re.compile(r"(?im)^([ \t]*[A-Za-z0-9_.-]*?(?:api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|secret|token|password|passwd)\s*[:=]\s*)(?!(?:true|false|null|none|\d+)\s*$)(['\"]?)[^'\"\r\n#{}[\]]{6,}\2")
 OVERCLAIM_RE = re.compile(r"(证明有效|证明存在因果|充分证明|proves?\s+causality|proves?\s+that\s+.*\s+causes|95%\s+of\s+(?:individuals|data|samples)\s+fall\s+within|95%的个体落在该区间)", re.IGNORECASE)
@@ -44,7 +44,7 @@ def _resolve_out(raw: str, result_dir: Path, cwd: Path) -> Path:
 def _type_matches(val: Any, expected: str) -> bool:
     if not expected:
         return True
-    tmap = {"string": str, "str": str, "boolean": bool, "bool": bool, "array": list, "list": list, "object": dict, "dict": dict}
+    tmap = {"null": type(None), "string": str, "str": str, "boolean": bool, "bool": bool, "array": list, "list": list, "object": dict, "dict": dict}
     for t in (p.strip().lower() for p in expected.split("|") if p.strip()):
         if (t in ("integer", "int") and isinstance(val, int) and not isinstance(val, bool)) or (t in ("number", "float") and is_finite_number(val)) or (t in tmap and isinstance(val, tmap[t]) and not (t in ("string", "str") and isinstance(val, bool))):
             return True
@@ -140,12 +140,16 @@ def _collect_declared_artifacts(result_data: dict[str, Any], explicit_keys: list
             s = node.strip()
             if len(s) >= 260 or URL_RE.match(s) or (" " in s and ("--" in s or s.lower().startswith(("python ", "python3 ", "bash ", "sh ", "rscript ")))):
                 return
-            if Path(s).suffix.lower() in ARTIFACT_EXTS or (key_name in explicit_keys and not (" " in s and not ("/" in s or "\\" in s) and any(c in s for c in ("(", ")", "=", "。", "，")))):
+            if key_name not in explicit_keys and (" " in s or "\n" in s) and not _stat_key(key_name):
+                return
+            if Path(s).suffix.lower() in ARTIFACT_EXTS or key_name in explicit_keys:
                 items.append((key_name, _resolve_out(s, result_dir, cwd)))
     _walk(result_data, "")
     return items
 
 def _audit_math_node(node: Any, path_str: str, is_success: bool, errors: list[str], warnings: list[str]) -> None:
+    if is_success and isinstance(node, float) and not math.isfinite(node):
+        errors.append(f"[Check 5] Non-finite float at {path_str}")
     if isinstance(node, list):
         for i, item in enumerate(node):
             _audit_math_node(item, f"{path_str}[{i}]", is_success, errors, warnings)
@@ -153,8 +157,6 @@ def _audit_math_node(node: Any, path_str: str, is_success: bool, errors: list[st
     if not isinstance(node, dict):
         return
     for k, v in node.items():
-        if isinstance(v, float) and not math.isfinite(v) and is_success:
-            errors.append(f"[Check 5] Non-finite float at {path_str}.{k}")
         if isinstance(v, str) and v.strip().lower() in ("nan", "inf", "-inf", "infinity") and is_success:
             errors.append(f"[Check 5] NaN/Inf string at {path_str}.{k}")
         if is_finite_number(v):
@@ -186,20 +188,34 @@ def _audit_math_node(node: Any, path_str: str, is_success: bool, errors: list[st
                 if is_finite_number(node.get(ek)):
                     ev = float(node[ek])
                     if not (lo - 1e-6 <= ev <= hi + 1e-6):
-                        errors.append(f"[Check 5] Estimate {ek}={ev} outside CI [{lo}, {hi}] at {path_str}")
+                        (warnings if ek == "effect_size" else errors).append(f"[Check 5] Estimate {ek}={ev} outside CI [{lo}, {hi}] at {path_str}")
                     break
 
-def _match_source_rows(tname: str, input_tables: list[tuple[str, int]]) -> int | None:
-    if tname:
-        tl, t_stem = tname.lower(), Path(tname.lower()).stem
-        for name, cnt in input_tables:
-            nl = name.lower()
-            if nl == tl or Path(nl).stem == t_stem or nl.endswith(f".{tl}"):
-                return cnt
-    main = [(n, c) for n, c in input_tables if not any(h in n.lower() for h in AUX_TABLE_HINTS)]
-    return main[0][1] if len(main) == 1 else (input_tables[0][1] if len(input_tables) == 1 else None)
+Source = tuple[Path, str, int]  # resolved file, literal SQLite table (empty for flat files), rows
 
-def _audit_stats_payload(stats_obj: Any, status: str, input_tables: list[tuple[str, int]], errors: list[str], warnings: list[str]) -> None:
+def _match_source_rows(hygiene: dict, tables: list[Source], case_dir: Path, warnings: list[str]) -> int | None:
+    name = str(hygiene.get("table_name") or "").strip().casefold()
+    src = str(hygiene.get("source_file") or "").strip().replace("\\", "/")
+    if src:
+        if "/" in src:
+            path = (case_dir / src).resolve()
+            tables = [t for t in tables if t[0] == path]
+        else:
+            tables = [t for t in tables if t[0].name.casefold() == src.casefold()]
+    if name:
+        exact = [t for t in tables if (t[1] or t[0].name).casefold() == name]
+        matches = exact or [t for t in tables if name in (
+            {f"{t[0].name}.{t[1]}".casefold(), f"{t[0].stem}.{t[1]}".casefold()} if t[1]
+            else {t[0].stem.casefold(), t[0].as_posix().casefold()})]
+    else:
+        matches = [t for t in tables if not any(h in (t[1] or t[0].name).lower() for h in AUX_TABLE_HINTS)] or tables
+    if len(matches) == 1:
+        return matches[0][2]
+    if matches or name or src:
+        warnings.append(f"[Check 3] Cannot identify a unique source for {src!r}/{name!r} ({len(matches)} matches). Verify source_file, table_name and n_raw.")
+    return None
+
+def _audit_stats_payload(stats_obj: Any, status: str, input_tables: list[Source], errors: list[str], warnings: list[str], case_dir: Path = Path(".")) -> None:
     is_success = status == "success"
     if not isinstance(stats_obj, dict):
         errors.append("[Check 5] Statistical results JSON must be an object.")
@@ -212,11 +228,10 @@ def _audit_stats_payload(stats_obj: Any, status: str, input_tables: list[tuple[s
         if any(w in imp for w in ("fill_zero", "zero_fill", "impute_zero", "replace_with_0")):
             errors.append(f"[Check 4] Prohibited zero-imputation declared: {imp}")
         n_raw, n_rem, n_dedup, n_miss, n_val = hygiene.get("n_raw"), hygiene.get("n_removed"), hygiene.get("n_after_dedup"), hygiene.get("n_missing"), hygiene.get("n_valid")
-        tname = str(hygiene.get("table_name") or "").strip()
         repro = stats_obj.get("reproducibility") if isinstance(stats_obj.get("reproducibility"), dict) else {}
         raw_sql = repro.get("sql_queries") if repro.get("sql_queries") is not None else hygiene.get("sql_queries")
         sql_q = " ".join(str(x) for x in raw_sql) if isinstance(raw_sql, list) else str(raw_sql or "")
-        src_rows = _match_source_rows(tname, input_tables)
+        src_rows = _match_source_rows(hygiene, input_tables, case_dir, warnings) if is_finite_number(n_raw) else None
         has_join = bool(re.search(r"\bJOIN\b", sql_q, re.IGNORECASE))
         if is_finite_number(n_raw) and src_rows is not None:
             nr = int(n_raw)
@@ -251,33 +266,23 @@ def _audit_stats_payload(stats_obj: Any, status: str, input_tables: list[tuple[s
             if not (has_eff or t.get("effect_size") is not None):
                 (errors if is_success else warnings).append(f"[Check 6] Missing effect_size for hypothesis_tests[{i}]")
             if not (has_ci or t.get("ci_low") is not None or t.get("ci") is not None):
-                (errors if is_success else warnings).append(f"[Check 6] Missing confidence interval for hypothesis_tests[{i}]")
+                explained = mname in {"spearman", "wilcoxon_signed_rank", "mann_whitney_u"} and t.get("p_method") in {"exact_permutation_abs", "exact_sign_flip", "exact_label_permutation", "normal_approx"} and _non_empty(t.get("note"))
+                (errors if is_success and not explained else warnings).append(f"[Check 6] Missing confidence interval for hypothesis_tests[{i}]")
         if len(tests) > 1 and not (has_mc or all(isinstance(t, dict) and (t.get("p_adj") is not None or t.get("adjusted_p") is not None or t.get("correction_method")) for t in tests)):
             (errors if is_success else warnings).append(f"[Check 6] Multiple tests (m={len(tests)}) without multiple_comparison correction")
 
-def _discover_stats(args: argparse.Namespace, res_data: dict[str, Any], contract: dict[str, Any], res_dir: Path, cwd: Path, errors: list[str]) -> dict[str, Any] | None:
-    stats_path: Path | None = Path(args.stats).resolve() if args.stats else None
-    stats_obj: dict[str, Any] | None = None
-    if stats_path is None:
-        for k in list(STATS_KEYS) + [k for k in contract["explicit_artifact_keys"] if k not in REPORT_KEYS]:
-            val = res_data.get(k)
-            if isinstance(val, str) and val.strip() and (k in STATS_KEYS or Path(val.strip()).suffix.lower() in (".json", ".jsonl") or "/" in val or "\\" in val):
-                stats_path = _resolve_out(val.strip(), res_dir, cwd)
-                break
-            if isinstance(val, dict):
-                stats_obj = val
-                break
-    if stats_path is not None:
-        if stats_path.is_file():
-            try:
-                return load_json_sig(stats_path)
-            except Exception as exc:
-                errors.append(f"[Check 5] Invalid statistical results JSON ({stats_path.name}): {exc}")
-        return None
-    if stats_obj is not None:
-        return stats_obj
-    stat_sig = ("hypothesis_tests", "descriptive_stats", "data_hygiene")
-    return next((v for v in res_data.values() if isinstance(v, dict) and any(sk in v for sk in stat_sig)), res_data if any(sk in res_data for sk in stat_sig) else None)
+def _stat_key(key: str) -> bool:
+    return key in STATS_KEYS or not {"stats","statistics","statistical"}.isdisjoint(key_words(key))
+
+def _stat_records(key: str, value: Any, origin: str, errors: list[str]) -> list[tuple[str, dict]]:
+    """Only statistical keys or recognizable contents establish a statistical role."""
+    named = _stat_key(key)
+    entries = value if isinstance(value, list) else [value]
+    if named and origin and not any((isinstance(v, dict) and v) or
+                                    (isinstance(value, list) and is_finite_number(v)) for v in entries):
+        errors.append(f"[Check 5] Missing statistical records in {origin}")
+    return [(origin or key, obj) for obj in entries
+            if isinstance(obj, dict) and (named or STAT_FIELDS.intersection(obj))]
 
 def cmd_audit(args: argparse.Namespace) -> int:
     """Run read-only Check 1-8 audit on result.json and declared statistical/report artifacts."""
@@ -293,23 +298,48 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return _fail_msg(f"[Check 1] Invalid result.json: {exc}", True)
     if not isinstance(res_data, dict):
         return _fail_msg("[Check 1] result.json must be a JSON object.", True)
-    contract = parse_output_contract(case_data.get("output_contract"))
+    if not isinstance(case_data, dict):
+        return _fail_msg("[Check 1] case.json must be a JSON object.", True)
+    raw_contract = case_data.get("output_contract")
+    contract = parse_output_contract(raw_contract)
+    schema = contract["kind"] == "json_schema"
+    closed = schema and raw_contract.get("additionalProperties") is False and not any(
+        k in raw_contract for k in ("patternProperties", "anyOf", "oneOf", "allOf", "$ref"))
+    if closed:
+        extra = sorted(res_data.keys() - raw_contract.get("properties", {}).keys())
+        if extra:
+            errors.append(f"[Check 1] Undeclared keys in closed contract: {extra}")
     exp_cid, got_cid = str(case_data.get("case_id") or ""), str(res_data.get("case_id") or "")
-    if exp_cid and got_cid != exp_cid:
+    if exp_cid and (not closed or "case_id" in res_data) and got_cid != exp_cid:
         errors.append(f"[Check 1] case_id mismatch: expected '{exp_cid}', got '{got_cid}'")
     status = str(res_data.get("status") or "").strip()
-    if status not in VALID_STATUSES:
+    if closed and "status" not in res_data:
+        status = "success"  # apply success checks without inserting a forbidden field
+    elif status not in VALID_STATUSES:
         errors.append(f"[Check 1] Invalid status '{status}', must be one of {sorted(VALID_STATUSES)}")
-    if pollution := find_schema_pollution(res_data):
+    if pollution := find_schema_pollution(res_data, raw_contract if schema else None):
         errors.append(f"[Check 1] JSON Schema meta-keywords leaked: {pollution}")
-    for rk in contract["required_keys"]:
+    fields = list(contract["required_keys"])
+    if contract["kind"] == "none" and status != "success":
+        fields = ["case_id", "status"]
+    if schema:
+        fields.extend(k for k in contract["field_types"] if k in res_data and k not in fields)
+    for rk in fields:
         val = res_data.get(rk)
         ok_chg = rk.lower() in ("change_records", "change_log") and isinstance(val, list)
-        if rk not in res_data or (not ok_chg and not _non_empty(val)):
+        if rk not in res_data or (not schema and not ok_chg and not _non_empty(val)):
             errors.append(f"[Check 1] Missing/empty required key '{rk}'")
         elif rk in contract["field_types"] and not _type_matches(val, contract["field_types"][rk]):
             errors.append(f"[Check 1] Type mismatch for '{rk}': expected {contract['field_types'][rk]}")
-    if "change_records" not in res_data and "change_log" not in res_data:
+        elif rk in contract.get("paths", {}):
+            target = contract["paths"][rk]
+            if not isinstance(val, str) or _resolve_out(val, res_path.parent, cwd) != _resolve_out(target, res_path.parent, cwd):
+                errors.append(f"[Check 1] Wrong path for '{rk}': expected {target}")
+        elif schema and isinstance(val, (list, str, dict)):
+            key = {list:"minItems", str:"minLength", dict:"minProperties"}[type(val)]
+            if len(val) < contract["minima"].get(rk, {}).get(key, 0):
+                errors.append(f"[Check 1] {rk} violates {key}")
+    if not closed and "change_records" not in res_data and "change_log" not in res_data:
         warnings.append("[Check 1] Missing 'change_records' audit trail.")
     passes.append("[Check 1] Contract & schema check completed.")
     if status in ("partial", "needs_review") and not (_non_empty(res_data.get("limits")) or _non_empty(res_data.get("uncertainty"))):
@@ -327,17 +357,34 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 if pr.get("corrupted"):
                     input_blockers = True
                 elif pr.get("kind") == "sqlite":
-                    input_tables.extend((st["table_name"], st["row_count"]) for st in pr.get("tables", []))
+                    input_tables.extend((fp, st["table_name"], st["row_count"]) for st in pr.get("tables", []))
                 else:
-                    input_tables.append((fp.name, pr.get("row_count", 0)))
+                    input_tables.append((fp, "", pr.get("row_count", 0)))
     if input_blockers and status == "success":
         errors.append("[Check 7] Missing or corrupted input table detected, cannot report status='success'")
-    artifacts = _collect_declared_artifacts(res_data, contract["explicit_artifact_keys"], res_path.parent, cwd)
-    for key, ap in artifacts:
+    stats = []
+    root = {}
+    for key, obj in res_data.items():
+        nested = [] if key in EXCLUDED_KEYS or key in STAT_FIELDS else _stat_records(key, obj, "", errors)
+        if nested:
+            stats.extend(nested)
+        else:
+            root[key] = obj
+    if STAT_FIELDS.intersection(root):
+        stats.append(("result.json", root))
+    artifacts = {}
+    for key, ap in _collect_declared_artifacts(res_data, contract["explicit_artifact_keys"], res_path.parent, cwd):
+        if ap not in artifacts or _stat_key(key):
+            artifacts[ap] = key
+    if args.report:
+        artifacts.setdefault(Path(args.report).resolve(), "report")
+    if args.stats:
+        artifacts[Path(args.stats).resolve()] = "stats_file"
+    for ap, key in artifacts.items():
         if not ap.is_file() or ap.stat().st_size == 0:
             errors.append(f"[Check 2] Declared artifact missing or empty ({key}): {ap}")
             continue
-        suf, raw = ap.suffix.lower(), ap.read_bytes()
+        suf, raw = ap.suffix.lower() or (".json" if _stat_key(key) else ""), ap.read_bytes()
         if suf == ".png":
             w, h = (int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")) if len(raw) >= 24 else (0, 0)
             if not (raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) >= 256 and raw[12:16] == b"IHDR" and w > 0 and h > 0):
@@ -346,6 +393,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
             errors.append(f"[Check 2] Invalid PDF header ({key}): {ap.name}")
         elif suf in (".json", ".jsonl", ".md", ".txt", ".py", ".csv", ".tsv", ".svg"):
             txt, _, _, rep = probe_encoding(raw)
+            if suf in (".json", ".jsonl"):
+                try:
+                    obj = json.loads(txt) if suf == ".json" else [json.loads(line) for line in txt.splitlines() if line.strip()]
+                    stats.extend(_stat_records(key, obj, ap.name, errors))
+                except ValueError as exc:
+                    role = "statistical results JSON" if _stat_key(key) else "JSON artifact"
+                    errors.append(f"[Check 5] Invalid {role} ({ap.name}): {exc}")
             if rep:
                 errors.append(f"[Check 8] Replacement char U+FFFD in {ap.name}")
             if suf == ".svg" and "<svg" not in txt.lower():
@@ -360,10 +414,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if suf == ".md" and OVERCLAIM_RE.search(txt):
                 warnings.append(f"[Check 7] Potential causal/CI overclaim wording in {ap.name}")
     passes.append(f"[Check 2/8] Checked {len(artifacts)} declared artifact(s).")
-    if (stats_obj := _discover_stats(args, res_data, contract, res_path.parent, cwd, errors)) is not None:
-        _audit_stats_payload(stats_obj, status, input_tables, errors, warnings)
-        passes.append("[Check 3-6] Statistical arithmetic, assumptions & effect-size audit completed.")
-    elif status == "success" and not (_non_empty(res_data.get("sources")) or _non_empty(res_data.get("reproducibility"))):
+    for origin, obj in stats:
+        issues, notes = [], []
+        _audit_stats_payload(obj, status, input_tables, issues, notes, case_path.parent)
+        errors.extend(f"{msg} ({origin})" for msg in issues)
+        warnings.extend(f"{msg} ({origin})" for msg in notes)
+    if stats:
+        passes.append(f"[Check 3-6] Audited {len(stats)} statistical record(s).")
+    elif not closed and status == "success" and not (_non_empty(res_data.get("sources")) or _non_empty(res_data.get("reproducibility"))):
         errors.append("[Check 3] Missing 'sources' or 'reproducibility' provenance.")
     code = 1 if errors else 0
     print(json.dumps({"exit_code": code, "errors": errors, "warnings": warnings, "passes": passes}, ensure_ascii=False, indent=2))

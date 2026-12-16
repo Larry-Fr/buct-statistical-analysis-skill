@@ -2,13 +2,15 @@
 
 ## 一、研究设计与假设检验路由表（13 类方法）
 
+Choose the target quantity and independent unit before using the table. Test diagnostics guide the uncertainty calculation. They cannot change a requested mean into a rank shift. Check `estimate_metric` after `two_group_test`. For a mean, calculate the mean contrast directly and use design-appropriate uncertainty, resampling whole pairs or clusters when relevant.
+
 | 研究设计 | 假设检查结果 | 推荐推断方法 | 匹配效应量 | 95% CI 方法 | 多重比较校正 | 推荐图表与误差棒口径 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **两组独立连续** | 正态 + 方差齐性 | Student t 检验 | Hedges' g（小样本修正） | 非中心 t / Bootstrap CI | 多指标时 BH-FDR 或 Holm | 散点+箱线图（中位数/IQR）或均值±95% CI |
 | **两组独立连续** | 正态 + 方差不齐 | Welch t 检验 | Hedges' g（不合并方差） | Welch-t / Bootstrap CI | 多指标时 BH-FDR 或 Holm | 散点+箱线图或均值±95% CI（标明 Welch） |
-| **两组独立连续** | 非正态或含强异常值 | Mann-Whitney U 检验 | Rank-biserial $r$ | Hodges-Lehmann 中位数差 95% CI | 多指标时 Holm / BH-FDR | 箱线图+散点（中位数与 IQR，禁单独柱状图） |
+| **两组独立连续** | 比较秩或位置 | Mann-Whitney U 检验 | Rank-biserial $r$ | Hodges-Lehmann 组间两两差值的中位数及区间（位置平移假设） | 多指标时 Holm / BH-FDR | 箱线图+散点（中位数与 IQR） |
 | **两组配对连续** | 差值正态 | 配对 t 检验 | Cohen's $d_z$ | 差值均数 95% CI | 多指标时 Holm / BH-FDR | 配对连线图 / 差值分布图 |
-| **两组配对连续** | 差值非正态 | Wilcoxon 符号秩检验 | Matched-pairs rank-biserial $r$ | 伪中位数 95% CI | 多指标时 Holm / BH-FDR | 配对连线图 + 差值箱线图 |
+| **两组配对连续** | 差值近似对称，目标为位置 | Wilcoxon 符号秩检验 | Matched-pairs rank-biserial $r$ | 伪中位数 95% CI | 多指标时 Holm / BH-FDR | 配对连线图 + 差值箱线图 |
 | **≥3 组独立连续** | 正态 + 方差齐性 | 单因素 ANOVA | $\omega^2$（偏 $\eta^2$ 辅助） | $\omega^2$ / 两两均值差 95% CI | Tukey HSD（回退 Holm） | 分组箱线图+散点（标明组间校正 p） |
 | **≥3 组独立连续** | 正态 + 方差不齐 | Welch ANOVA | $\omega^2$ / 调节后解释率 | Games-Howell 95% CI | Games-Howell（回退 Welch+Holm） | 分组箱线图+散点 |
 | **≥3 组独立连续** | 非正态 | Kruskal-Wallis H 检验 | $\epsilon^2$（或 $\eta_H^2$） | Bootstrap 95% CI | Dunn 检验 + Holm / BH-FDR | 分组箱线图+散点（标明中位数/IQR） |
@@ -19,10 +21,13 @@
 | **多自变量预测连续结局** | VIF < 10、残差近似正态且同方差、$n > p+1$ | OLS 多元线性回归（整体 $F$ + 偏 $t$ 检验） | $R^2$ / 调整 $R^2$ / 标准化 $\beta$ | 回归系数 $t$ 分布 95% CI | 多变量/多模型时 BH-FDR 或 Holm | 预测值-实测值散点图 / 残差诊断图 / 系数森林图（标 95% CI） |
 
 ### 相关性与 OLS 回归补充规则
-- **Pearson / Spearman 边界**：双变量显著偏态、存在单调非线性或强异常值时从 Pearson 退回 Spearman $\rho$；当 $n \le 3$（Fisher-z 分母 $\sqrt{n-3}$ 无意义）或 $|r| \to 1$ 时必须执行边界钳位（如 $|r| \le 1 - 10^{-12}$），严禁因 `atanh` 溢出产生 `Inf`/`NaN`。
-- **OLS 多元回归与 VIF 诊断**：必须同步报告 $R^2$、调整 $R^2$（Adjusted $R^2$）、整体 $F$ 检验（$df_1 = p, df_2 = n - p - 1$）、各变量 $\text{VIF}_j = 1 / (1 - R_j^2)$ 及残差正态性/同方差性检查（如残差散点对比或 Shapiro/JB 检验）。若 $\text{VIF} \ge 10$ 必须触发共线性警示；若 $R_j^2 \ge 1 - 10^{-12}$、矩阵秩亏或特征零方差，令 `vif = null` 并标记 `collinear: true`，安全处理不可逆情况。
+- **秩相关**：独立、可交换的观测对，n≤9 可调用 correlation_test 的 spearman 分支，按 |ρ| 计算精确置换 p，保留并列秩。更大非完美样本默认用 t 近似，稀疏或并列严重时另做固定种子置换敏感性检验。小样本或完美秩相关不输出 Fisher 区间，保留 note；若契约强制区间且无法可靠估计，说明限制并降级。
+- **OLS 多元回归与 VIF 诊断**：必须同步报告 $R^2$、调整 $R^2$（Adjusted $R^2$）、整体 $F$ 检验（$df_1 = p, df_2 = n - p - 1$）、各变量 $\text{VIF}_j = 1 / (1 - R_j^2)$ 及残差正态性/同方差性检查（如残差散点对比或 Shapiro/JB 检验）。若 $\text{VIF} \ge 10$ 必须触发共线性警示（有限值看 high_vif，勿当作秩亏）；若 $R_j^2 \ge 1 - 10^{-12}$、矩阵秩亏或特征零方差，令 `vif = null` 并标记 `collinear: true`，安全处理不可逆情况。
 
 ---
+
+- 小样本秩检验：独立组标签须可交换，配对非零差值须在零假设下对称。读取 p_method 区分精确置换、符号翻转和正态近似。原语对无法可靠估计的区间以 null 和 note 说明。自动路由的秩位置差与算术均值差可能方向相反，不能混用。
+- Fix the comparison family before calling `adjust_pvalues` (bh, fdr_bh, holm, bonferroni). If a planned test is unavailable, follow the protocol. For a fixed Holm family, a conservative option is to reserve its slot with 1 during adjustment only. Report that test as unavailable. Explain any change to the family size. Align paired, correlation and regression inputs before calling the helpers.
 
 ## 二、双层多重比较校正规范
 
@@ -40,7 +45,7 @@
 
 1. **存储亲和性错位（Type Affinity Mismatch）**：SQLite 允许 `TEXT` 列存放数值或带单位字符串（如 `"12.5 mg/L"`），也允许 `REAL`/`INTEGER` 列混入文本缺失符（如 `"ND"`、`"-999"`）。探底与解析时应忽略 `VIEW` 与无声明类型列，对基础表逐列核查真实值分布；可唯一换算的文本数值须做可逆提取并在 `change_records` 留痕，不可换算的混合单位禁止猜测倍率。
 2. **多表 `JOIN` 与单表卫生对齐**：面对含字典/元数据辅表（表名含 `dict`、`dictionary`、`metadata`、`glossary`、`lookup`）的 SQLite 库，须识别业务主分析表并精确填入 `data_hygiene.table_name`；若采用跨表 `JOIN` 或条件筛选，必须在 `reproducibility.sql_queries` 写出实际 SQL 并填写 `data_hygiene.filter_rule`，确保 `n_raw` 与查询口径可审计。
-3. **主键/ID 列排除去重（PK Exclusion）**：去重分析必须排除 SQLite `pk=True` 主键列以及 `id`、`*_id` 代理键列（若排除后剩余 0 个非 ID 业务列则跳过并记 `None`），单独报告 `non_id_duplicate_rows`，防止自增主键掩盖真实重复实验样本。
+3. **主键/ID 列排除去重（PK Exclusion）**：去重分析必须排除 SQLite `pk=True` 主键列以及 `id`、`*_id` 代理键列（若排除后剩余 0 个非 ID 业务列则跳过并记 `None`），单独报告 `non_id_duplicate_rows`，标出候选重复。受试者不同或独立实验的同值记录不能仅据此删除。
 
 ---
 

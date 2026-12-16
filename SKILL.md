@@ -1,53 +1,49 @@
 ---
 name: scientific-statistical-analysis
-description: 科研统计分析与结果解读 Skill（Statistical Analysis & Interpretation）。适用于 CSV/TSV/JSON/SQLite 科研数据集的缺失与异常治理、非 ID 重复记录去重、正态性与方差齐性假设检验、参数/非参数推断统计路由、多元回归与 VIF 诊断、双层多重比较校正、效应量与 95% CI 计算、图表生成及可复跑代码交付。触发词：统计分析、结果解读、描述统计、推断统计、假设检验、效应量、置信区间、多重比较、回归分析、SQLite 科研数据、statistical analysis、hypothesis testing、effect size、confidence interval。
+description: 科研统计分析与结果解读。处理 CSV、TSV、JSON、SQLite 的描述统计、假设检验、重复测量、相关、回归、效应量、置信区间、多重比较、敏感性分析及可复跑交付。Statistical analysis and interpretation.
 ---
 
-# 科研统计分析与结果解读（Statistical Analysis & Interpretation）
+# 科研统计分析与结果解读
 
-## 一、核心防错红线
+先读 task.md、case.json 和数据字典。题面指定的目标量、方法、output_contract、文件名和预算优先。简单问题直接计算并交付，避免无关检验、额外文件和重复描述。复杂结构查 FORMAT.md，统计方法与边界查 references/stat_rules.md。
 
-1. **严禁记忆套数或内置数据集**：必须现场读取 `/input/` 真实文件或 SQLite 并记录 `input_sha256` 与实际行数；禁止使用 `sklearn`/`seaborn` 内置样本或凭记忆补写数值。
-2. **缺失、异常、重复与变更透明治理**：严禁将 `NA`/`-999`/`ND`/空串当 `0` 或静默删行；去重须排除主键/ID 列检出真重复；必须输出 `n_raw / n_removed / n_missing / n_valid`、双口径描述统计及 `result.json` 中的 `change_records`。
-3. **先验假设、效应量与双层校正**：先检正态性与方差齐性再路由（含 OLS/VIF 共线性诊断），严禁 ≥3 组套用未校正两样本 t 检验；每项检验须绑效应量与 95% CI，执行“组内两两 × 跨指标 BH-FDR”双层校正。
-4. **区分显著性与实际意义，诚实降级**：严禁将 `p < 0.05` 夸大为因果或将 95% CI 误读为个体范围；`audit` 修复上限 `2` 轮，遇阻塞按 `FORMAT.md` 置 `"partial"` 或 `"needs_review"` 并写明 `limits`/`uncertainty`，绝不清空已有产物。
+## 1. 核对输入与分母
 
-## 二、关键路径与状态对照
+```bash
+python3 -B /skills/weekly-skill/scripts/stat_kit.py inspect --input /input/case.json --workdir /app/work
+```
 
-| 项 | 容器默认约定（支持本地回退） | 关键要求 |
-| :--- | :--- | :--- |
-| Skill 入口 | `/skills/weekly-skill`（回退相对路径 `scripts/`） | 含 `SKILL.md`、`FORMAT.md`、`references/stat_rules.md` |
-| 原语库（可选） | `/skills/weekly-skill/scripts/stat_methods.py` | 纯标准库+SciPy 加速统计原语（按需导入，非强制 DSL） |
-| 输入与工作区 | `/input/case.json` + `task.md` → `/app/work` | 探测 CSV/JSON/SQLite、多表/存储亲和性与字典，禁改输入 |
-| 最终交付 | `/app/output/result.json` 及契约声明产物 | `output_contract` 键名与结构 **100% 优先**；路径相对父目录解析 |
-| `status` 三态 | `"success"` / `"partial"` / `"needs_review"` | 非 `"success"` 必填非空 `limits` 或 `uncertainty`；标量 `0`/`False` 有效 |
+本地将路径换成本题目录和 Skill 目录下的 scripts/。读取原文件，不改写或重建数据。记录来源、实际行数和 input_sha256。结合字典核对编码、单位、缺失码、SQLite 类型和表关系。NA、ND、-999 等疑似缺失不能填 0，逗号小数不能直接去逗号。
 
-## 三、四步三段式确定性流水线
+- 确认一个独立样本是什么。非 ID 列相同只标为候选重复。不同个体的相同值、独立复测应保留。
+- 配对按实体键和时点对齐，按方案处理技术重复，说明缺对。联表核对每个键的匹配数、未匹配记录、时间范围和行数变化，避免多算。
+- 逐阶段核对原始数、排除原因、有效分母。不同指标缺失口径分开说明。缺少主表或数据损坏时不编造结果。
 
-### Step 1：探底与数据健康画像（`inspect`）
-- **01 交付要求**：运行探底命令（无 `/skills/weekly-skill` 时回退相对路径 `scripts/stat_kit.py`）：
-  ```bash
-  python3 -B /skills/weekly-skill/scripts/stat_kit.py inspect --input /input/case.json --workdir /app/work
-  ```
-  解析 `case_id`、`output_contract`、多表 SQLite/存储亲和性错位、非 ID 重复行、缺失哨兵、异常值、零方差、`n<3` 组及可用科学库。
-- **02 事实边界**：未探底前严禁假设编码、分隔符、SQLite 表名或单位；严禁修改输入文件。
-- **03 异常处理**：退出码 `1` 或损坏 SQLite/缺失主表时停止分析，按 `FORMAT.md` 置 `"needs_review"` 落盘。
+## 2. 保持统计问题不变
 
-### Step 2：契约锁定与统计方案对齐
-- **01 交付要求**：读取同目录 `FORMAT.md` 与 `references/stat_rules.md`，**100% 优先锁定 `output_contract` 指定键名与结构**（支持独立 JSON 文件或内嵌字典；仅在未定制时回退 `FORMAT.md` 第二节默认结构），对齐清洗规则、方法路由与图表规范。
-- **02 事实边界**：严禁将 `$schema`/`properties`/`required`/`allOf` 写入 `result.json`；单位未定义或样本不足禁止强行参数检验。
-- **03 异常处理**：遇零方差、`n<3`、共线性（`VIF>=10`）或违背假设，按 `stat_rules.md` 切换非参数/精确检验或降级标注。
+锁定对比方向、单位、预设检验族和实际意义阈值。按设计检查差值或残差的分布、方差齐性和回归共线性。均值差不能用秩位置差替代。主分析保留预设样本，异常值另做敏感性分析。
 
-### Step 3：确定性统计计算、绘图与可复现落盘
-- **01 交付要求**：可按需导入 `/skills/weekly-skill/scripts/stat_methods.py`（或 `<skill_dir>/scripts/stat_methods.py`、相对回退 `scripts/stat_methods.py`，非强制 DSL）或直接用 `scientific-python` 编写固定种子（`seed=42`）可复跑脚本 `reproducible_analysis.py`；有对比/分布/趋势可视化需求且 `matplotlib` 可用时，主动以 `Agg` 后端生成 `dpi>=150` 图表（标明单位、`n` 与误差棒口径）。严格按 `output_contract` 键名与结构交付结果（未定制时回退 `FORMAT.md` 第二节默认 `statistical_results.json`、`analysis_report.md`、`reproducible_analysis.py`），并在 `result.json` 中记录 `change_records`。
-- **02 事实边界**：`n_raw - n_removed == n_after_dedup` 与 `n_valid + n_missing == n_after_dedup` 须算术自洽（SQLite `JOIN` 须在 `sql_queries` 声明）；严禁要求纯文本模型“肉眼看图”，图片有效性由 `audit` 确定性校验。
-- **03 异常处理**：无法检验指标或失败 SQL 保留原始摘要并记录限制，不填造 `p` 值或输出 `NaN`/`Inf`。
+- 可用成熟库或 scripts/stat_methods.py。独立可交换的小样本秩相关可用 correlation_test(x, y, method="spearman")，n≤9 按 |ρ| 枚举含并列的置换。重复测量需按设计限制置换。
+- 多组事后比较与跨指标校正分开。adjust_pvalues 支持 holm、bh、bonferroni。只在定义的检验族内校正，单一预设检验无需重复校正。
 
-### Step 4：硬审计与科学语义复核（`audit`）
-- **01 交付要求**：运行只读审计命令（含契约、算术、AST 语法与 PNG 文件头/尺寸校验）：
-  ```bash
-  python3 -B /skills/weekly-skill/scripts/stat_kit.py audit --input <case.json> --output <result.json>
-  ```
-  退出码为 `0` 后，逐条完成 `FORMAT.md` 第五节（`第五节 科学语义复核清单`）的 **6 项科学语义复核** 即可交付。
-- **02 事实边界**：仅依据 `audit` 报告与磁盘真实文件下结论；严禁清空已有合法产物；存在 `[ERROR]` 时严禁标 `"success"`。
-- **03 异常处理**：退出码 `1` 时仅针对 `[ERROR]` 局部修补并重跑 `audit`（上限 `2` 轮）；仍受客观阻塞时诚实置 `"partial"` 或 `"needs_review"` 并写明 `limits` 与 `uncertainty` 后交付。
+### Answer the research question in the requested language
+
+Lead with the decision the evidence supports. Name the comparison, time point and independent n. Give the signed effect in its original unit and an interval for that same quantity, or explain why it cannot be estimated.
+
+Compare the interval with both the null and any stated practical threshold. An improvement can be credible while its value remains uncertain. Without a threshold, describe the scale. Match causal language to the design.
+
+If exclusions, weighting or multiplicity matter, show the relevant estimates or adjusted evidence side by side and say which decision changes. Link the main claim to the source table and fields, the selection rule and a result key or calculation. Use the requested format, without extra sections or files.
+
+## 3. 一次计算，生成全部交付
+
+脚本从原文件计算，用同一结果生成 JSON、报告和所需图表。排除数、方向、区间、显著项名称和阈值判断都由数据驱动。固定随机种子 42。独立复跑不得依赖旧输出、临时目录或未随交付提供的库。需要图表时使用无界面后端，标明单位、n 和误差棒口径。
+
+按契约写 /app/output/result.json 与指定产物，路径相对结果文件解析，不复制 Schema 关键字。没有定制契约时按 FORMAT.md 提供统计结果、报告、复跑脚本、sources 与 change_records。用干净目录复跑，核对关键数字与文字。
+
+## 4. 只读验收
+
+```bash
+python3 -B /skills/weekly-skill/scripts/stat_kit.py audit --input /input/case.json --output /app/output/result.json
+```
+
+检查脚本不能代替科学复核。对错误局部修补并复验，最多两轮，保留已有合法产物。完成才用 success，局部受阻用 partial，主分析无法进行用 needs_review，具体说明 limits 或 uncertainty。

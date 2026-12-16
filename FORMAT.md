@@ -6,14 +6,14 @@
 
 ## 一、异构 `output_contract` 适配与命名优先原则
 
-构建 `/app/output/result.json` 前，必须以 `stat_kit.py inspect` 解析出的 `output_contract` 为唯一结构基准：
+构建 `/app/output/result.json` 前，以原始 `output_contract` 为准，inspect 只辅助提取。遇到引用、条件或组合分支，按原始契约逐项核对：
 
 1. **四态契约解析规则**：
-   - `json_schema`：提取展开后的业务必填键（支持 `required`、`properties`、`allOf` 浅层合并）；若无 `required` 则提取非元关键字属性名。
+   - `json_schema`：提取展开后的业务必填键（支持 `required`、`properties`、`allOf` 浅层合并）；仅 required 声明必填，properties 中其他字段可省略。允许空数组或 null 时遵照类型和长度约束。
    - `list`：直接将字符串列表视为 `result.json` 必填字段名。
    - `dict`：提取非元关键字的业务键名及其期望类型/路径。
    - `none`：未显式声明契约时，默认要求 `case_id`、`status`、`statistical_results`、`analysis_report`、`reproducible_analysis`、`sources`、`change_records`。
-2. **零 Schema 污染禁令**：严禁将 `$schema`、`properties`、`required`、`allOf`、`items`、`additionalProperties` 等 JSON Schema 元关键字写入 `result.json`。
+2. **Schema**. Do not copy schema definitions into results. Keep business fields such as `items` when the schema declares them. In a closed object, omit undeclared metadata. Check nested rules, references and alternatives against the original contract. The CLI covers basic top-level types, minima and simple closed objects.
 3. **命名与结构 100% 优先原则**：`output_contract`（及 `task.md` 约定）的键名、路径或内嵌结构拥有 **100% 优先级**（如 `stats_file`、`report_md`、`cleaning_summary`、`plots` 等自定义键，或直接将统计结果字典内嵌在 `result.json` 中）；**仅当 `output_contract` 未规定自定义键名或输出结构时，才回退使用第二节的默认参考 Schema**。
 4. **相对路径与零清空铁律**：相对路径优先相对 `result.json` 所在父目录解析，回退 `cwd`；标量 `0` 与 `False` 均属于有效非空值；已在磁盘真实生成的合法文件，任何情况下严禁清空为 `null` 或 `[]`。
 
@@ -21,7 +21,7 @@
 
 ## 二、默认回退交付结构与规范（无定制契约时适用）
 
-> 本节为 `output_contract` 未指定自定义结构时的**默认回退参考结构**；既支持将 `statistical_results` 作为独立 JSON 文件路径引用，也支持作为内嵌 `dict` 直接写入 `result.json`。
+> For a successful task without a custom contract, use the seven entry keys in section 1. Supply a statistics JSON file or embedded object, a report and a runnable script. Select the applicable analyses below. When a step is blocked, preserve completed work and explain what is missing.
 
 ### 1. 入口清单：`result.json`
 包含：
@@ -32,10 +32,10 @@
 - 各交付产物路径或内嵌对象（默认：`statistical_results`、`analysis_report`、`reproducible_analysis`，以及已生成的图表路径如 `charts`/`plots`）
 
 ### 2. 结构化统计结果：`statistical_results.json`（或内嵌字典）
-- `data_hygiene`：`table_name`（SQLite 多表时必填主分析表名或 `JOIN` 逻辑名）、`filter_rule`（若有条件筛选须声明）、`n_raw`、`n_removed`、`non_id_duplicate_rows`（排除主键/ID 列后的真实重复行数）、`n_after_dedup`、`n_missing`、`n_valid`、`missing_handling`（严禁出现 `fill_zero`/`impute_zero`）、`outlier_summary`（IQR/MAD 异常点数与敏感性策略）、`unit_standardization`、`type_affinity_notes`（如存在 SQLite 存储亲和性错位时记录）。
+- `data_hygiene`：`table_name`（SQLite 多表时必填主分析表名或 `JOIN` 逻辑名）、`filter_rule`（若有条件筛选须声明）、`n_raw`、`n_removed`、`non_id_duplicate_rows`（排除代理键后的候选重复行数）、`n_after_dedup`、`n_missing`、`n_valid`、`missing_handling`（严禁出现 `fill_zero`/`impute_zero`）、`outlier_summary`（IQR/MAD 异常点数与敏感性策略）、`unit_standardization`、`type_affinity_notes`（如存在 SQLite 存储亲和性错位时记录）。
 - `descriptive_stats`：按变量/分组输出 `n`、`missing`、`mean`、`sd`、`median`、`q1`、`q3`、`iqr`、`min`、`max`、`unit`、`skewness`。
 - `assumption_checks`：逐项记录正态性检验（Shapiro-Wilk 或 Jarque-Bera `statistic`、`p_value`、`passed`、`engine`、`note`）与方差齐性检验（Brown-Forsythe Levene `statistic`、`p_value`、`passed`、`engine`）及样本量/设计结构判断。
-- `hypothesis_tests`：每条包含 `comparison`、`group_count`、`method`、`statistic`、`df`（或 `df1`/`df2`）、`p_value`、`p_adj`（若适用）、`correction_method`、`assumption_checks`（或引用顶层）、`effect_size`（含 `metric`、`value`、`magnitude`）、`ci_low`、`ci_high`、`ci_level`（默认 `0.95`）。
+- `hypothesis_tests`：每条包含 `comparison`、`group_count`、`method`、`statistic`、`df`（或 `df1`/`df2`）、`p_value`、`p_adj`（若适用）、`correction_method`、`assumption_checks`（或引用顶层）、`estimate` 与 `estimate_metric`（区间对应的原尺度目标量）、`effect_size`（含 `metric`、`value`、`magnitude`）、`ci_low`、`ci_high`、`ci_level`（默认 `0.95`）。
 - `regression_models`（当存在多元回归/预测任务时）：`r2`、`adj_r2`、`f_stat`、`df1`、`df2`、`p_value`、`coefficients`（含估计值、`se`、`t_stat`、`p_value`、`ci_low`、`ci_high`）、`vif`（含 `collinear` 标记，若 `VIF >= 10` 或 $R_j^2 \ge 1-10^{-12}$ 显式警示）、`residual_normality`。
 - `effect_sizes` & `confidence_intervals`：与 `hypothesis_tests` 一一对应，保证 `ci_low <= estimate <= ci_high` 且无 `NaN`/`Inf`。
 - `multiple_comparison`：`family_size`、`method`（涵盖组内两两事后校正 `Tukey HSD` / `Games-Howell` / `Dunn + Holm` 及跨指标 `Benjamini-Hochberg FDR` / `Holm-Bonferroni` 双层策略）、`pairwise_results`。
@@ -43,7 +43,7 @@
 - `reproducibility`：`python_version`、`packages`、`random_seed`（`42`）、`input_sha256`、`sql_queries`（SQLite 查询及 `JOIN` 逻辑必填）、`reproducible_command`。
 
 ### 3. 人类可读解读：`analysis_report.md`
-必须依次包含：1) 数据来源、多表关联与质量口径（含 `change_records` 变更摘要、清洗前后 `n` 与单位）；2) 描述统计（均值±SD 与中位数[IQR] 双口径）；3) 假设检验与方法选择依据（含回归 VIF 与残差检查）；4) 推断结果、效应量、95% CI 与双层校正解读（明确区分统计显著与实际意义，禁止因果外推）；5) 图表说明与误差棒口径；6) 适用边界、剩余不确定性与需人工确认项。
+Use the form the researcher requested. Give the answer first, followed by just enough evidence to reproduce it. Explain why the method fits the design, which exclusions affect the denominator and how uncertainty changes the decision. Include diagnostics, corrections and figure notes when relevant.
 
 ### 4. 可复跑脚本：`reproducible_analysis.py`
 独立运行脚本，固定 `seed=42`，包含完整文件读取或 `sqlite3` SQL 查询逻辑、可选导入 `stat_methods.py`（或调用 `scipy`/`numpy`/`statsmodels`）、环境版本记录与 CLI 参数；必须通过 `ast.parse` 语法审计并实际复跑输出。
@@ -51,10 +51,11 @@
 ### 5. SQLite 多表处理与图表生成规范
 - **SQLite 多表、存储亲和性与 PK 排除去重**：
   1. **主表与 `JOIN` 对齐**：面对多表 SQLite（如实验主表 + `dict`/`dictionary`/`metadata`/`glossary`/`lookup` 辅表），应在 `data_hygiene.table_name` 明确分析表名；若需跨表 `JOIN` 或过滤行，必须在 `reproducibility.sql_queries` 声明 SQL 并填写 `data_hygiene.filter_rule`。
-  2. **PK/ID 排除去重**：检测重复样本时，必须排除 `pk=True` 主键列与 `id`/`*_id` 代理标识列（若无非 ID 列则跳过），分别核实全列重复与 `non_id_duplicate_rows`，防止自增主键掩盖真实重复观测。
-  3. **存储亲和性陷阱**：警惕声明为 `TEXT` 实存数值或带单位字符串（如 `"12.5 mg/L"`）以及数值列混入非缺失文本的亲和性错位；执行可逆解析并在 `change_records` 留痕，遇无法唯一换算的混合单位禁止猜倍率。
+  2. **Source identity**. Use the literal table name. If more than one database has that table, identify `data_hygiene.source_file` relative to `case.json` when permitted. An ambiguous match gives a warning. Reconcile the denominator against the actual query.
+  3. **Repeated values**. Exclude surrogate IDs only when flagging candidate duplicates. Check entity, time and import history before removing a row. Keep independent observations with equal values.
+  4. **存储亲和性陷阱**：警惕声明为 `TEXT` 实存数值或带单位字符串（如 `"12.5 mg/L"`）以及数值列混入非缺失文本的亲和性错位；执行可逆解析并在 `change_records` 留痕，遇无法唯一换算的混合单位禁止猜倍率。
 - **图表主动生成与无视觉确定性校验**：
-  1. **生成条件与绘图参数**：当任务包含组间对比、分布展示、相关性/回归趋势或契约要求图表，且运行环境含 `matplotlib` 时，必须在脚本开头设置非交互后端 `matplotlib.use("Agg")`，保存 `dpi >= 150` 的 `.png` / `.svg` / `.pdf` 图表。
+  1. When requested or useful for a decision, render plots with `matplotlib.use("Agg")` before importing pyplot. Use at least 150 dpi for raster output.
   2. **图面标注规范**：每张图表须在坐标轴/标题/图注中写清物理单位、各组有效样本量 `n` 以及误差棒或箱体定义（`SD`、`95% CI` 或 `Median & IQR`）。
   3. **禁止纯文本“肉眼看图”**：在纯文本推理环境中，严禁要求模型“打开并肉眼查看 PNG”；图表有效性统一由 `stat_kit.py audit` 对 `.png`（魔数 `\x89PNG\r\n\x1a\n` + `IHDR` 宽高 `> 0` + 字节 `>= 256`）、`.svg`（含 `<svg`）或 `.pdf`（含 `%PDF`）进行确定性审计。
 
@@ -75,12 +76,12 @@
   "sources": ["experiment.sqlite (sha256: ab12cd34...)"],
   "change_records": [
     {
-      "step": "dedup_and_clean",
-      "action": "remove_non_id_duplicates",
+      "step": "check_repeated_values",
+      "action": "retain_independent_observations",
       "target": "measurements",
-      "rule": "exclude_pk_id_columns",
+      "rule": "verify specimen identities against the run log",
       "affected_rows": 2,
-      "reason": "removed exact duplicate records across measurement columns"
+      "reason": "distinct specimens had equal readings"
     },
     {
       "step": "missing_normalization",
@@ -118,16 +119,16 @@ python3 -B /skills/weekly-skill/scripts/stat_kit.py audit --input /input/case.js
 | `status` | 触发条件 | 必填附加字段 |
 | :--- | :--- | :--- |
 | `"success"` | `audit` 退出码 `0`、主分析与假设/效应量/CI/校正完整、无阻塞性输入缺陷 | `sources` 非空 |
-| `"partial"` | 存在局部阻塞（如某列高缺失 `>50%`、部分组 `n<3` 仅能报描述统计、严重共线性或缺图表渲染器），但其余主体分析已真实完成 | 非空 `limits` 与 `uncertainty` |
-| `"needs_review"` | 致命阻塞（`case.json` 缺失、SQLite 损坏、必需表缺失、全列缺失或零方差无法统计） | 非空 `limits` 与 `uncertainty` |
+| `"partial"` | 存在局部阻塞，但其余主体分析已真实完成 | 非空 `limits` 或 `uncertainty` |
+| `"needs_review"` | 致命阻塞（`case.json` 缺失、SQLite 损坏、必需表缺失、全列缺失或零方差无法统计） | 非空 `limits` 或 `uncertainty` |
 
 ---
 
 ## 五、科学语义复核清单（`audit` 通过后逐项确认）
 
-1. **口径溯源与修改留痕**：`n_raw`、非 ID 去重数（`non_id_duplicate_rows`）、缺失数、有效样本数与 `change_records` 在 `result.json`、统计结果及 `analysis_report.md` 间 100% 一致，未把 `NA`/`-999`/`ND` 当 `0`。
+1. **口径溯源与修改留痕**：`n_raw`、候选重复数（`non_id_duplicate_rows`）、实际删除数、缺失数、有效样本数与 `change_records` 在 `result.json`、统计结果及 `analysis_report.md` 间一致，未把 `NA`/`-999`/`ND` 当 `0`。
 2. **方法、回归前提与设计匹配**：独立 vs 配对、2 组 vs ≥3 组、正态/齐性结果、OLS 共线性（`VIF < 10`）与残差检查和最终选用的检验/模型逻辑自洽。
-3. **效应量、区间与双层校正一致性**：所有 95% CI 均围绕点估计且方向与检验结论一致，无 `p_adj < p_value`，无 `NaN`/`Inf`。
-4. **显著性 vs 实际意义**：大样本下微弱差异（`p < 0.05` 但效应量极小）已明确提示实际意义有限；小样本不显著已提示检验效能受限。
+3. **效应量、区间与双层校正一致性**：区间与其估计量同尺度，区分边际区间和多重校正后的判断，无 `p_adj < p_value`，无 `NaN`/`Inf`。
+4. **Decision**. If an interval includes effects above and below a stated threshold, its attainment remains uncertain. A failure to reject a zero effect does not establish equivalence. If the choice of sample or model changes the decision, show both results.
 5. **反因果与防误读**：报告中无“证明有效/因果成立”等越界断言，且未把置信区间解释为“95% 的个体取值范围”。
 6. **单位、误差棒与图表合规**：数值均带原始/标准化单位；生成/推荐图表的坐标轴单位、样本量 `n` 与误差棒口径（SD / 95% CI / IQR）清晰且通过 `audit` 确定性文件校验。

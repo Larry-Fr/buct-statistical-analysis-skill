@@ -42,28 +42,29 @@ def is_finite_number(val: Any) -> bool:
 
 def try_float(val: Any) -> float | None:
     """Parse scalar to finite float if possible."""
-    if is_finite_number(val):
-        return float(val)
+    if is_missing_sentinel(val) or isinstance(val, bool):
+        return None
     if isinstance(val, str):
-        s = val.strip().replace(",", "")
-        if not s or s.lower() in MISSING_SENTINELS:
-            return None
-        try:
-            f = float(s)
-            return f if math.isfinite(f) else None
-        except ValueError:
-            return None
-    return None
+        val = val.strip()
+        if "," in val:
+            if not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", val):
+                return None
+            val = val.replace(",", "")
+    try:
+        f = float(val)
+        return f if math.isfinite(f) and f not in (-999, -9999) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 def is_missing_sentinel(val: Any) -> bool:
-    """Check whether a cell represents missing/ND/sentinel data."""
-    if val is None:
+    """Probe defaults only. An explicit data dictionary takes priority."""
+    if val is None or (isinstance(val, str) and val.strip().lower() in MISSING_SENTINELS):
         return True
-    if isinstance(val, float):
-        return not math.isfinite(val)
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val in (-999, -9999)
-    return isinstance(val, str) and val.strip().lower() in MISSING_SENTINELS
+    try:
+        f = float(val)
+        return not math.isfinite(f) or f in (-999, -9999)
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 def probe_encoding(raw: bytes) -> tuple[str, str, bool, bool]:
     """Decode bytes with BOM/UTF-16/UTF-8/GB18030 fallback."""
@@ -96,33 +97,37 @@ def load_json_sig(path: Path) -> Any:
     """Load JSON handling UTF-8 BOM."""
     return json.loads(probe_encoding(path.read_bytes())[0].lstrip("\ufeff"))
 
-def find_schema_pollution(obj: Any) -> list[str]:
+def find_schema_pollution(obj: Any, schema: Any = None) -> list[str]:
     """Return any JSON Schema meta-keywords leaked as keys in result.json."""
     hits: list[str] = []
+    schema = schema if isinstance(schema, dict) else {}
     if isinstance(obj, dict):
+        props = {k:v for part in [schema, *schema.get("allOf", [])] if isinstance(part, dict)
+                 and isinstance(part.get("properties"), dict) for k,v in part["properties"].items()}
         for k, v in obj.items():
-            if str(k) in SCHEMA_META_KEYS:
+            if str(k) in SCHEMA_META_KEYS and k not in props:
                 hits.append(str(k))
-            hits.extend(find_schema_pollution(v))
+            hits.extend(find_schema_pollution(v, props.get(k)))
     elif isinstance(obj, list):
         for item in obj:
-            hits.extend(find_schema_pollution(item))
+            hits.extend(find_schema_pollution(item, schema.get("items")))
     return sorted(set(hits))
+
+def key_words(key: str) -> list[str]:
+    return re.split(r"[^a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", key).lower())
 
 def _is_strict_art_key(key: str) -> bool:
     kl = key.lower()
-    strict_exact = {"statistical_results", "stats_results", "analysis_results", "analysis_report", "interpretation_report", "reproducible_analysis", "reports", "charts", "plots", "figures"}
-    return kl in strict_exact or any(w in kl for w in ("file", "path", "script", "plot", "chart", "figure"))
+    strict_exact = {"statistical_results", "stats_results", "analysis_results", "analysis_report", "interpretation_report", "reproducible_analysis", "reports", "report_md", "stats_json"}
+    return kl in strict_exact or key_words(key)[-1] in {"file","files","path","paths","script","scripts","plot","plots","chart","charts","figure","figures"}
 
 def parse_output_contract(raw: Any) -> dict[str, Any]:
     """Parse heterogeneous output_contract (json_schema, list, dict, none)."""
-    if raw is None:
-        return {"kind": "none", "required_keys": ["case_id", "status"], "field_types": {}, "explicit_artifact_keys": []}
     if isinstance(raw, list):
         keys = [str(k).strip() for k in raw if str(k).strip() and str(k).strip() not in SCHEMA_META_KEYS]
         return {"kind": "list", "required_keys": keys or ["case_id", "status"], "field_types": {}, "explicit_artifact_keys": [k for k in keys if _is_strict_art_key(k)]}
     if isinstance(raw, dict):
-        is_schema = any(k in raw for k in ("$schema", "properties", "required", "allOf")) or (raw.get("type") == "object" and isinstance(raw.get("properties"), dict))
+        is_schema = any(k in raw for k in ("$schema", "properties", "required", "allOf", "oneOf", "anyOf", "$ref", "$defs", "additionalProperties")) or raw.get("type") == "object"
         if is_schema:
             props: dict[str, Any] = {}
             req: list[str] = []
@@ -131,14 +136,29 @@ def parse_output_contract(raw: Any) -> dict[str, Any]:
                     if isinstance(blk.get("properties"), dict):
                         props.update(blk["properties"])
                     if isinstance(blk.get("required"), list):
-                        req.extend(str(x) for x in blk["required"] if str(x) not in SCHEMA_META_KEYS)
-            req = list(dict.fromkeys(req)) or [str(k) for k in props if str(k) not in SCHEMA_META_KEYS]
-            ftypes = {str(k): str(v.get("type") or "") for k, v in props.items() if isinstance(v, dict) and str(k) not in SCHEMA_META_KEYS}
-            return {"kind": "json_schema", "required_keys": req or ["case_id", "status"], "field_types": ftypes, "explicit_artifact_keys": [k for k, t in ftypes.items() if t == "string" and _is_strict_art_key(k)]}
+                        req.extend(str(x) for x in blk["required"])
+            ftypes, minima = {}, {}
+            for k, spec in props.items():
+                if not isinstance(spec, dict):
+                    continue
+                t = spec.get("type", "")
+                ftypes[k] = "|".join(map(str, t)) if isinstance(t, list) else str(t)
+                minima[k] = {key: spec[key] for key in ("minItems", "minLength", "minProperties") if isinstance(spec.get(key), int)}
+            return {"kind": "json_schema", "required_keys": list(dict.fromkeys(req)),
+                    "field_types": ftypes, "minima": minima,
+                    "explicit_artifact_keys": [k for k,t in ftypes.items() if "string" in t.split("|") and _is_strict_art_key(k)]}
         keys = [str(k) for k in raw if str(k) not in SCHEMA_META_KEYS]
-        ftypes = {str(k): (v if isinstance(v, str) else "") for k, v in raw.items() if str(k) not in SCHEMA_META_KEYS}
-        return {"kind": "dict", "required_keys": keys or ["case_id", "status"], "field_types": ftypes, "explicit_artifact_keys": [k for k in keys if _is_strict_art_key(k)]}
-    return {"kind": "none", "required_keys": ["case_id", "status"], "field_types": {}, "explicit_artifact_keys": []}
+        types = {"string","str","integer","int","number","float","boolean","bool","object","dict","array","list","null"}
+        values = {k:raw[k].strip() for k in keys if isinstance(raw[k], str)}
+        ftypes = {k:v for k,v in values.items() if all(t.strip().lower() in types for t in v.split("|"))}
+        paths = {k:v for k,v in values.items() if k not in ftypes and not URL_RE.match(v)
+                 and Path(v).suffix.lower() in TABLE_EXTS | DOC_EXTS | {".py",".png",".svg",".pdf"}}
+        return {"kind":"dict", "required_keys":keys or ["case_id","status"], "field_types":ftypes,
+                "paths":paths, "explicit_artifact_keys":[k for k in keys if k in paths or _is_strict_art_key(k)]}
+    default = ["case_id","status","statistical_results","analysis_report","reproducible_analysis","sources","change_records"]
+    return {"kind":"none", "required_keys":default, "field_types":{
+                "statistical_results":"string|object", "analysis_report":"string", "reproducible_analysis":"string"},
+            "explicit_artifact_keys":[k for k in default if _is_strict_art_key(k)]}
 
 def _resolve_in(raw: str, case_dir: Path, workdir: Path) -> Path:
     p = Path(raw)
