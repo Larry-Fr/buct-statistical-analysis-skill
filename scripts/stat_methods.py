@@ -101,6 +101,49 @@ def _ranks_with_ties(vals: Sequence[float]) -> tuple[list[float], float]:
             ranks[order[k]] = avg
         i = j
     return ranks, tie_sum
+def _kendall(xs, ys):
+    """Kendall tau-b with a conditional, absolute-score permutation tail."""
+    n = len(xs)
+    m = n*(n-1)
+    def ties(values):
+        sizes = Counter(values).values()
+        return (sum(t*(t-1)//2 for t in sizes), sum(t*(t-1)*(t-2) for t in sizes),
+                sum(t*(t-1)*(2*t+5) for t in sizes))
+    tx, x0, x1 = ties(xs)
+    ty, y0, y1 = ties(ys)
+    # Sort by x then y. Strict y inversions never include a tie in either margin.
+    ordered = sorted(zip(xs, ys))
+    ranks = {y:i for i,y in enumerate(sorted(set(ys)),1)}
+    tree = [0]*(len(ranks)+1)
+    discord = 0
+    for _,y in reversed(ordered):
+        i = ranks[y]-1
+        while i:
+            discord += tree[i]
+            i -= i & -i
+        i = ranks[y]
+        while i < len(tree):
+            tree[i] += 1
+            i += i & -i
+    score = m//2 - tx - ty + ties(ordered)[0] - 2*discord
+    tau = score / math.sqrt((m//2-tx)*(m//2-ty))
+    if not (tx or ty) and n <= 33:
+        # Count permutations by their inversion number, including both tails.
+        hist = [1]
+        for k in range(2,n+1):
+            hist = [sum(hist[max(0,i-k+1):i+1]) for i in range(len(hist)+k-1)]
+        hits = sum(c for i,c in enumerate(hist) if abs(m//2-2*i) >= abs(score))
+        return tau, hits/math.factorial(n), "exact_permutation" if n <= 9 else "exact_inversions"
+    if n <= 9:
+        pairs = [(i,j) for i in range(n) for j in range(n) if xs[i] < xs[j]]
+        def extreme(z):
+            return abs(sum((z[j]>z[i])-(z[j]<z[i]) for i,j in pairs)) >= abs(score)
+        return tau, sum(map(extreme,permutations(ys)))/math.factorial(n), "exact_permutation"
+    if HAS_SCIPY:
+        return tau, float(sp_stats.kendalltau(xs,ys,variant="b").pvalue), "scipy_kendalltau"
+    var = (m*(2*n+5)-x1-y1)/18 + 2*tx*ty/m + x0*y0/(9*m*(n-2))
+    return tau, _norm_p_two(score/math.sqrt(var)), "normal_tie_corrected"
+
 def _none_test(note: str, **extra: Any) -> dict[str, Any]:
     return {"method": "none", "statistic": None, "df": None, "p_value": None, "effect_size": None, "effect_metric": "none", "ci_low": None, "ci_high": None, "ci_level": 0.95, "engine": "stdlib", "note": note, **extra}
 
@@ -238,27 +281,62 @@ def _wilcoxon(diffs: Sequence[float], seed: int) -> dict[str, Any]:
         out.update(ci_low=None, ci_high=None, ci_level=None, note="Approximate shift CI unreliable for discrete or tied sample")
     return out
 
-def two_group_test(g1: Sequence[Any], g2: Sequence[Any], paired: bool = False, seed: int = 42) -> dict[str, Any]:
-    """Automatic assumption-aware two-group comparison with effect size and 95% CI."""
+def two_group_test(g1, g2, paired=False, seed=42, target="auto", *, method="auto"):
+    """Contrast A against B. Explicit targets always take precedence over diagnostics."""
+    target, method = str(target).lower(), str(method).lower()
+    routes = ({"paired_t":"mean", "wilcoxon_signed_rank":"location"} if paired else
+              {"welch_t":"mean","student_t":"mean","mann_whitney_u":"location"})
+    if target not in {"auto","mean","location","rank","median","risk_difference"}:
+        raise ValueError("Unsupported target")
+    if method != "auto":
+        if method not in routes or (target != "auto" and routes[method] != ("location" if target=="rank" else target)):
+            raise ValueError("Method does not match design or target")
+        if target == "auto":
+            target = routes[method]
+    if target == "risk_difference":
+        if paired or any(_sf(v) not in (0,1) for g in (g1,g2) for v in g):
+            raise ValueError("Independent binary observations required")
+        if __package__:
+            from .stat_exact import risk_difference
+        else:
+            from stat_exact import risk_difference
+        return risk_difference(sum(int(float(v)) for v in g1),len(g1),sum(int(float(v)) for v in g2),len(g2))
+    def rank_result(out, checks):
+        if target == "rank":
+            estimate = out["effect_size"] if paired else out["statistic"]/(len(x1)*len(x2))
+            out.update(estimate=estimate, estimate_metric="rank_biserial_r" if paired else "probability_superiority",
+                       ci_low=None, ci_high=None, ci_level=None, note="Shift interval does not apply to the rank effect.")
+        return {**out, "assumption_checks":checks, "target":target, "engine":"stdlib"}
+    def descriptive(estimate, metric):
+        return _none_test("Descriptive only. No supported interval or test for this target and sample.",
+                          estimate=estimate, estimate_metric=metric, target=target, ci_level=None)
     if paired:
         diffs = [float(a) - float(b) for a, b in zip(g1, g2, strict=True) if _sf(a) is not None and _sf(b) is not None]
+        if diffs and target == "median":
+            return descriptive(_quantile(sorted(diffs),.5), "median_paired_diff")
+        if diffs and target == "mean" and (len(diffs)<3 or max(diffs)==min(diffs)):
+            return descriptive(math.fsum(diffs)/len(diffs), "mean_diff")
         if len(diffs) < 3:
             return _none_test("n < 3: paired test skipped", assumption_checks={})
         norm, (md, sd_d) = check_normality(diffs), _mean_sd(diffs)
-        if sd_d > 0.0 and norm["passed"] is True:
+        if sd_d > 0.0 and (target == "mean" or (target == "auto" and norm["passed"] is True)):
             df, se = len(diffs) - 1, sd_d / math.sqrt(len(diffs))
             t_s, tc = md / se, _t_crit(df, 0.95)
-            return {"method": "paired_t", "statistic": t_s, "df": df, "p_value": _t_p_two(abs(t_s), df), "estimate": md, "estimate_metric": "mean_diff", "effect_size": md / sd_d, "effect_metric": "cohens_dz", "ci_low": md - tc * se, "ci_high": md + tc * se, "ci_level": 0.95, "assumption_checks": {"diff_normality": norm}, "engine": "stdlib"}
-        return {**_wilcoxon(diffs, seed), "assumption_checks": {"diff_normality": norm}, "engine": "stdlib"}
+            return {"method": "paired_t", "statistic": t_s, "df": df, "p_value": _t_p_two(abs(t_s), df), "estimate": md, "estimate_metric": "mean_diff", "effect_size": md / sd_d, "effect_metric": "cohens_dz", "ci_low": md - tc * se, "ci_high": md + tc * se, "ci_level": 0.95, "assumption_checks": {"diff_normality": norm}, "target": "mean", "engine": "stdlib"}
+        return rank_result(_wilcoxon(diffs,seed), {"diff_normality":norm})
     x1, x2 = _clean(g1), _clean(g2)
+    if x1 and x2 and target == "median":
+        return descriptive(_quantile(sorted(x1),.5)-_quantile(sorted(x2),.5), "median_diff")
+    if x1 and x2 and target=="mean" and (min(len(x1),len(x2))<3 or (max(x1)==min(x1) and max(x2)==min(x2))):
+        return descriptive(math.fsum(x1)/len(x1)-math.fsum(x2)/len(x2), "mean_diff")
     if len(x1) < 3 or len(x2) < 3:
         return _none_test("group n < 3: test skipped", assumption_checks={})
     n1, n2, homo = check_normality(x1), check_normality(x2), check_homogeneity([x1, x2])
     (m1, s1), (m2, s2) = _mean_sd(x1), _mean_sd(x2)
-    if (s1 > 0.0 or s2 > 0.0) and n1["passed"] is True and n2["passed"] is True:
+    if (s1 > 0.0 or s2 > 0.0) and (target == "mean" or (target == "auto" and n1["passed"] is True and n2["passed"] is True)):
         k1, k2 = len(x1), len(x2)
         j_c, md, v1, v2 = 1.0 - 3.0 / (4.0 * (k1 + k2) - 9.0), m1 - m2, s1 * s1 / k1, s2 * s2 / k2
-        if homo["passed"] is True:
+        if method == "student_t" or (target == "auto" and homo["passed"] is True):
             df = float(k1 + k2 - 2)
             sp = math.sqrt(((k1 - 1) * s1 * s1 + (k2 - 1) * s2 * s2) / df)
             se, gv, meth = sp * math.sqrt(1.0 / k1 + 1.0 / k2), (md / sp) * j_c, "student_t"
@@ -266,8 +344,8 @@ def two_group_test(g1: Sequence[Any], g2: Sequence[Any], paired: bool = False, s
             se, df = math.sqrt(v1 + v2), ((v1 + v2) ** 2) / (v1 * v1 / (k1 - 1) + v2 * v2 / (k2 - 1))
             gv, meth = (md / math.sqrt(0.5 * (s1 * s1 + s2 * s2))) * j_c, "welch_t"
         t_s, tc = md / se, _t_crit(df, 0.95)
-        return {"method": meth, "statistic": t_s, "df": df, "p_value": _t_p_two(abs(t_s), df), "estimate": md, "estimate_metric": "mean_diff", "effect_size": gv, "effect_metric": "hedges_g", "ci_low": md - tc * se, "ci_high": md + tc * se, "ci_level": 0.95, "assumption_checks": {"normality_g1": n1, "normality_g2": n2, "homogeneity": homo}, "engine": "stdlib"}
-    return {**_mwu(x1, x2, seed), "assumption_checks": {"normality_g1": n1, "normality_g2": n2, "homogeneity": homo}, "engine": "stdlib"}
+        return {"method": meth, "statistic": t_s, "df": df, "p_value": _t_p_two(abs(t_s), df), "estimate": md, "estimate_metric": "mean_diff", "effect_size": gv, "effect_metric": "hedges_g", "ci_low": md - tc * se, "ci_high": md + tc * se, "ci_level": 0.95, "assumption_checks": {"normality_g1": n1, "normality_g2": n2, "homogeneity": homo}, "target": "mean", "engine": "stdlib"}
+    return rank_result(_mwu(x1,x2,seed), {"normality_g1":n1, "normality_g2":n2, "homogeneity":homo})
 def adjust_pvalues(p_values: Sequence[float], method: str = "bh") -> list[float]:
     """Adjust p-values for multiple testing ('bh'/'fdr_bh', 'bonferroni' or 'holm')."""
     method = method.lower()
@@ -312,6 +390,11 @@ def multigroup_test(groups: dict[str, Sequence[Any]] | Sequence[Sequence[Any]], 
     cmap = [(str(k), _clean(v)) for k, v in (groups.items() if isinstance(groups, dict) else [(f"G{i}", g) for i, g in enumerate(groups)])]
     if len(cmap) < 2 or any(len(v) < 2 for _, v in cmap):
         return _none_test("requires >= 2 groups with n >= 2", df1=None, df2=None, pairwise_results=[], assumption_checks={})
+    adjust_pvalues([], posthoc_correction)
+    # One common affine transform preserves all ranks, F tests and standardized contrasts.
+    anchor = cmap[0][1][0]
+    scale = max(abs(v-anchor) for _,g in cmap for v in g) or 1
+    cmap = [(k,[(v-anchor)/scale for v in g]) for k,g in cmap]
     gs, names = [v for _, v in cmap], [nm for nm, _ in cmap]
     norms, homo = {k: check_normality(v) for k, v in cmap}, check_homogeneity(gs)
     all_norm, any_var = all(n["passed"] is True for n in norms.values()), any(_mean_sd(v)[1] > 0.0 for v in gs)
@@ -356,7 +439,14 @@ def _hypergeom_p(a: int, r1: int, c1: int, n: int) -> float:
     return math.exp(math.lgamma(r1 + 1) + math.lgamma(n - r1 + 1) + math.lgamma(c1 + 1) + math.lgamma(n - c1 + 1) - math.lgamma(n + 1) - math.lgamma(a + 1) - math.lgamma(r1 - a + 1) - math.lgamma(c1 - a + 1) - math.lgamma(n - r1 - c1 + a + 1))
 def categorical_test(table: Sequence[Sequence[Any]]) -> dict[str, Any]:
     """Chi-square or Fisher exact test with Cramer's V, Odds Ratio (2x2), and safety guards."""
-    mat = [[float(x) for x in row] for row in table]
+    from decimal import Decimal, InvalidOperation
+    try:
+        raw = [[Decimal(str(v)) for v in row] for row in table]
+    except (InvalidOperation, ValueError, TypeError):
+        return _none_test("invalid counts: integer frequencies required")
+    if any(not v.is_finite() or v < 0 or v != v.to_integral_value() or v > 2**53 for row in raw for v in row):
+        return _none_test("negative, non-integer or out-of-range frequencies cannot be used for count tests")
+    mat = [[int(v) for v in row] for row in raw]
     r, c = len(mat), len(mat[0]) if mat else 0
     if r < 2 or c < 2 or any(len(row) != c or any(not math.isfinite(v) or v < 0.0 for v in row) for row in mat):
         return _none_test("invalid contingency table")
@@ -368,7 +458,7 @@ def categorical_test(table: Sequence[Sequence[Any]]) -> dict[str, Any]:
     lt5, min_exp = sum(1 for row in exp for e in row if e < 5.0), min(e for row in exp for e in row)
     df, v_est, se_v, notes = (r - 1) * (c - 1), max(0.0, min(1.0, math.sqrt(chi2 / (n_tot * min(r - 1, c - 1))))), 1.0 / math.sqrt(max(1.0, n_tot)), []
     if r == 2 and c == 2 and min_exp < 5.0:
-        a, r1, c1, nt = int(round(mat[0][0])), int(round(r_sums[0])), int(round(c_sums[0])), int(round(n_tot))
+        a, r1, c1, nt = mat[0][0], r_sums[0], c_sums[0], n_tot
         p_obs = _hypergeom_p(a, r1, c1, nt)
         pv, meth = _clamp_p(sum(_hypergeom_p(k, r1, c1, nt) for k in range(max(0, r1 + c1 - nt), min(r1, c1) + 1) if _hypergeom_p(k, r1, c1, nt) <= p_obs * (1.0 + 1e-12))), "fisher_exact"
     else:
@@ -385,17 +475,30 @@ def categorical_test(table: Sequence[Sequence[Any]]) -> dict[str, Any]:
     return {**out, "note": "; ".join(notes)} if notes else out
 def correlation_test(xs: Sequence[Any], ys: Sequence[Any], method: str = "auto") -> dict[str, Any]:
     """Two-sided correlation. Exact small-sample Spearman tails assume exchangeability."""
+    requested = str(method).lower()
+    if requested not in {"auto", "pearson", "spearman", "kendall"}:
+        raise ValueError("Expected auto, pearson, spearman or kendall")
     pairs = [(float(x), float(y)) for x, y in zip(xs, ys, strict=True) if _sf(x) is not None and _sf(y) is not None]
     n = len(pairs)
     if n < 3 or max(p[0] for p in pairs) == min(p[0] for p in pairs) or max(p[1] for p in pairs) == min(p[1] for p in pairs):
         return _none_test("n < 3 or zero variance: correlation skipped", r=None, r_squared=None)
     px, py = [p[0] for p in pairs], [p[1] for p in pairs]
-    use_m = ("pearson" if (check_normality(px)["passed"] is True and check_normality(py)["passed"] is True) else "spearman") if method == "auto" else method.lower()
+    use_m = ("pearson" if (check_normality(px)["passed"] is True and check_normality(py)["passed"] is True) else "spearman") if requested == "auto" else requested
+    if use_m == "kendall":
+        tau, pv, p_method = _kendall(px, py)
+        return {"method":"kendall", "r":tau, "estimate":tau, "effect_size":tau, "effect_metric":"kendall_tau_b",
+                "r_squared":None, "df":None, "p_value":pv, "p_method":p_method, "n":n, "ci_low":None,
+                "ci_high":None, "ci_level":None, "engine":"scipy" if p_method.startswith("scipy") else "stdlib",
+                "note":"Independent exchangeable pairs required. Pearson Fisher interval does not apply to tau-b."}
     ux, uy = (_ranks_with_ties(px)[0], _ranks_with_ties(py)[0]) if use_m == "spearman" else (px, py)
-    mx, my = math.fsum(ux) / n, math.fsum(uy) / n
-    if (den := math.sqrt(math.fsum((a - mx) ** 2 for a in ux) * math.fsum((b - my) ** 2 for b in uy))) <= 1e-30:
-        return _none_test("zero rank/value variance", r=None, r_squared=None)
-    r, df = max(-1.0, min(1.0, math.fsum((a - mx) * (b - my) for a, b in zip(ux, uy)) / den)), n - 2
+    def standardize(v):
+        offsets = [a-v[0] for a in v]
+        delta = math.fsum(offsets)/n
+        scale = max(abs(a-delta) for a in offsets)
+        return [(a-delta)/scale for a in offsets]
+    cx, cy = standardize(ux), standardize(uy)
+    den = math.sqrt(math.fsum(a*a for a in cx)*math.fsum(b*b for b in cy))
+    r, df = max(-1.0, min(1.0, math.fsum(a*b for a,b in zip(cx,cy))/den)), n-2
     pv = 0.0 if abs(r) >= 1.0 - 1e-12 else _t_p_two(abs(r * math.sqrt(df / max(1e-15, 1.0 - r * r))), df)
     if use_m == "spearman" and (n <= 9 or abs(r) == 1):
         # Doubled centered midranks give integer comparisons even with ties.
@@ -417,53 +520,69 @@ def correlation_test(xs: Sequence[Any], ys: Sequence[Any], method: str = "auto")
     rc, se = max(-1.0 + 1e-12, min(1.0 - 1e-12, r)), 1.0 / math.sqrt(max(1, n - 3))
     lo, hi = (-1.0, 1.0) if n <= 3 else (min(r, math.tanh(math.atanh(rc) - 1.959964 * se)), max(r, math.tanh(math.atanh(rc) + 1.959964 * se)))
     return {"method": use_m, "r": r, "estimate": r, "effect_size": r, "r_squared": r * r, "df": df, "p_value": pv, "ci_low": lo, "ci_high": hi, "ci_level": 0.95, "engine": "stdlib"}
-def _solve_ls(A: list[list[float]], b: list[float]) -> tuple[list[float], list[list[float]] | None, int]:
-    m, p = len(A), len(A[0])
-    sc = [(cm * math.sqrt(math.fsum((A[i][j] / cm) ** 2 for i in range(m))) if (cm := max(abs(A[i][j]) for i in range(m))) > 0.0 else 0.0) for j in range(p)]
-    if any(s <= 0.0 or not math.isfinite(s) for s in sc):
-        return [0.0] * p, None, 0
-    an = [[A[i][j] / sc[j] for j in range(p)] for i in range(m)]
-    xtx = [[math.fsum(an[i][j] * an[i][k] for i in range(m)) for k in range(p)] for j in range(p)]
-    aug = [xtx[j][:] + [1.0 if j == k else 0.0 for k in range(p)] + [math.fsum(an[i][j] * b[i] for i in range(m))] for j in range(p)]
-    rank = 0
-    for col in range(p):
-        piv = max(range(col, p), key=lambda r: abs(aug[r][col]))
-        if abs(aug[piv][col]) <= 1e-12 * max(1.0, max(abs(aug[r][col]) for r in range(col, p))):
-            continue
-        aug[col], aug[piv] = aug[piv], aug[col]
-        aug[col] = [v / aug[col][col] for v in aug[col]]
-        for r in range(p):
-            if r != col and aug[r][col] != 0.0:
-                aug[r] = [aug[r][k] - aug[r][col] * aug[col][k] for k in range(2 * p + 1)]
-        rank += 1
-    if rank < p:
-        return [0.0] * p, None, rank
-    beta, inv = [aug[j][2 * p] / sc[j] for j in range(p)], [[aug[j][p + k] / (sc[j] * sc[k]) for k in range(p)] for j in range(p)]
-    return ([0.0] * p, None, rank - 1) if not (all(math.isfinite(v) for v in beta) and all(math.isfinite(v) for r in inv for v in r)) else (beta, inv, rank)
-def _vif_item(xv: list[list[float]], j: int, p: int, n: int, name: str) -> dict[str, Any]:
-    xj = [r[j] for r in xv]
-    if max(xj) == min(xj) or p == 1:
-        return {"feature": name, "vif": None if max(xj) == min(xj) else 1.0, "collinear": max(xj) == min(xj)}
-    x_oth = [[1.0] + [r[k] for k in range(p) if k != j] for r in xv]
-    bj, invj, rj_rank = _solve_ls(x_oth, xj)
-    sst_j = _centered_ss(xj)
-    r2_j = 1.0 if (invj is None or rj_rank < p or sst_j <= 0.0) else 1.0 - math.fsum((xj[i] - math.fsum(x_oth[i][k] * bj[k] for k in range(p))) ** 2 for i in range(n)) / sst_j
-    return {"feature": name, "vif": None, "collinear": True} if r2_j >= 1.0 - 1e-12 else {"feature": name, "vif": 1.0 / (1.0 - r2_j), "collinear": False, "high_vif": r2_j >= 0.9}
+def _dot(a,b):
+    return math.fsum(x*y for x,y in zip(a,b))
+
+def _qr(columns):
+    """Reorthogonalized QR on centered, scaled columns. Return Q and inverse R."""
+    p = len(columns)
+    q, inv = [], [[0.0]*p for _ in columns]
+    for j,col in enumerate(columns):
+        scale = math.hypot(*col)
+        if not scale:
+            return None, None
+        v = [x/scale for x in col]
+        weights = [0.0]*p
+        weights[j] = 1/scale
+        for _ in range(2):
+            for k,u in enumerate(q):
+                prod = _dot(u,v)
+                v = [x-prod*y for x,y in zip(v,u)]
+                for i in range(k+1):
+                    weights[i] -= prod*inv[i][k]
+        length = math.hypot(*v)
+        if length <= 1e-12:
+            return None, None
+        q.append([x/length for x in v])
+        for i in range(j+1):
+            inv[i][j] = weights[i]/length
+    return q, inv
+
 def ols_regression(X: Sequence[Sequence[Any]], y: Sequence[Any], feature_names: Sequence[str] | None = None) -> dict[str, Any]:
     """Multiple OLS regression with VIF collinearity guard and residual normality check."""
     rows = [([float(v) for v in xr], float(yv)) for xr, yv in zip(X, y, strict=True) if _sf(yv) is not None and all(_sf(v) is not None for v in xr)]
     n, p = len(rows), len(rows[0][0]) if rows else 0
     names = list(feature_names) if feature_names else [f"x{j}" for j in range(p)]
     empty = {"r2": None, "adj_r2": None, "f_stat": None, "df1": p, "df2": max(0, n - p - 1), "p_value": None, "coefficients": [], "vif": [], "residual_normality": None, "engine": "stdlib"}
-    if n <= p + 1 or p == 0 or (ss_tot := _centered_ss([r[1] for r in rows])) <= 0.0:
-        return {**empty, "note": "insufficient observations (n <= p + 1)" if n <= p + 1 or p == 0 else "zero variance in target y"}
-    xv, yv = [r[0] for r in rows], [r[1] for r in rows]
-    beta, inv, rank = _solve_ls((design := [[1.0] + r for r in xv]), yv)
-    vifs = [_vif_item(xv, j, p, n, names[j]) for j in range(p)]
-    if inv is None or rank < p + 1:
-        return {**empty, "vif": vifs, "note": "rank-deficient or collinear design matrix"}
-    resids = [yv[i] - math.fsum(design[i][k] * beta[k] for k in range(p + 1)) for i in range(n)]
+    if not p or n <= p+1:
+        return {**empty,"note":"insufficient observations (n <= p + 1)"}
+    if len(names)!=p or any(len(row)!=p for row,_ in rows):
+        raise ValueError("Inconsistent predictor width or feature names")
+    def centered(v):
+        d = [x-v[0] for x in v]
+        mean = math.fsum(d)/n
+        return v[0]+mean, [x-mean for x in d]
+    means, cols = zip(*(centered(c) for c in zip(*(row for row,_ in rows))))
+    ym, yc = centered([v for _,v in rows])
+    ss_tot = _dot(yc,yc)
+    if not ss_tot:
+        return {**empty, "note":"zero variance in target y"}
+    q, inv = _qr(cols)
+    if inv is None:
+        return {**empty, "vif":[{"feature":k,"collinear":True,"vif":None} for k in names],
+                "note":"rank-deficient or collinear design matrix"}
+    proj = [_dot(u,yc) for u in q]
+    slopes = [_dot(row,proj) for row in inv]
+    beta = [ym-_dot(means,slopes), *slopes]
+    # R^-1 maps projections to slopes. Transform the intercept variance separately.
+    diag = [_dot(row,row) for row in inv]
+    vifs = []
+    for name,col,d in zip(names,cols,diag):
+        vif = max(1.,_dot(col,col)*d)
+        vifs.append({"feature":name,"vif":vif,"high_vif":vif>=10,"collinear":False})
+    diag.insert(0, 1/n+math.fsum(_dot(means,v)**2 for v in zip(*inv)))
+    resids = [v-_dot(row,proj) for v,row in zip(yc,zip(*q))]
     r2, df1, df2 = max(0.0, min(1.0, 1.0 - (ss_res := math.fsum(r * r for r in resids)) / ss_tot)), p, n - p - 1
     s2, tc = ss_res / df2, _t_crit(df2, 0.95)
-    coefs = [{"term": cn, "beta": beta[ki], "se": (se := math.sqrt(max(0.0, s2 * inv[ki][ki]))), "t_stat": (tv := beta[ki] / se if se > 0.0 else None), "p_value": _t_p_two(abs(tv), df2) if tv is not None else None, "ci_low": beta[ki] - tc * se, "ci_high": beta[ki] + tc * se} for ki, cn in enumerate(["intercept"] + names)]
+    coefs = [{"term": cn, "beta": beta[ki], "se": (se := math.sqrt(max(0.0, s2 * diag[ki]))), "t_stat": (tv := beta[ki] / se if se > 0.0 else None), "p_value": _t_p_two(abs(tv), df2) if tv is not None else None, "ci_low": beta[ki] - tc * se, "ci_high": beta[ki] + tc * se} for ki, cn in enumerate(["intercept"] + names)]
     return {"r2": r2, "adj_r2": 1.0 - (1.0 - r2) * (n - 1) / df2, "f_stat": (f_stat := ((ss_tot - ss_res) / df1) / s2 if s2 > 0.0 else None), "df1": df1, "df2": df2, "p_value": _f_p(f_stat, df1, df2) if f_stat is not None else None, "coefficients": coefs, "vif": vifs, "residual_normality": check_normality(resids), "engine": "stdlib"}

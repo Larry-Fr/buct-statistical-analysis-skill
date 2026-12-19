@@ -17,7 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from data_probe import (  # noqa: E402
     URL_RE, classify_role, collect_case_files, detect_scientific_env, find_schema_pollution,
-    is_finite_number, key_words, load_json_sig, parse_output_contract, probe_any_table, probe_encoding,
+    is_finite_number, key_words, load_json_sig, case_contract, probe_any_table, probe_encoding,
 )
 
 EXCLUDED_KEYS = {"case_id", "status", "limits", "uncertainty", "warnings", "errors", "notes", "logs", "sources", "analysis_summary", "change_records", "change_log", "data_hygiene", "reproducibility", "table_name", "reproducible_command", "sql_queries"}
@@ -26,7 +26,7 @@ AUX_TABLE_HINTS = ("dict", "dictionary", "metadata", "glossary", "lookup", "code
 ARTIFACT_EXTS = {".csv", ".tsv", ".json", ".jsonl", ".md", ".txt", ".py", ".png", ".pdf", ".svg"}
 VALID_STATUSES = {"success", "partial", "needs_review"}
 STATS_KEYS = ("statistical_results", "stats_results", "analysis_results", "results_file", "stats_file", "stats_json")
-STAT_FIELDS = {"hypothesis_tests", "descriptive_stats", "data_hygiene", "regression_models"}
+STAT_FIELDS = {"hypothesis_tests", "descriptive_stats", "data_hygiene", "regression_models", "p_value", "p_adj", "estimate_metric", "p_values", "raw_p_values", "odds_ratio"}
 SECRET_RES = (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"), re.compile(r"\bAKIA[0-9A-Z]{16}\b"))
 YAML_SECRET_RE = re.compile(r"(?im)^([ \t]*[A-Za-z0-9_.-]*?(?:api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|secret|token|password|passwd)\s*[:=]\s*)(?!(?:true|false|null|none|\d+)\s*$)(['\"]?)[^'\"\r\n#{}[\]]{6,}\2")
 OVERCLAIM_RE = re.compile(r"(证明有效|证明存在因果|充分证明|proves?\s+causality|proves?\s+that\s+.*\s+causes|95%\s+of\s+(?:individuals|data|samples)\s+fall\s+within|95%的个体落在该区间)", re.IGNORECASE)
@@ -54,6 +54,55 @@ def _redact_secrets(text: str) -> str:
     for pat in SECRET_RES:
         text = pat.sub("[REDACTED]", text)
     return YAML_SECRET_RE.sub(r"\1[REDACTED]", text)
+
+def _schema_check(value, spec, errors, warnings, path="result"):
+    """Validate the common subset offline and expose unsupported constraints."""
+    if spec is False:
+        errors.append(f"[Check 1] Forbidden field at {path}")
+    if not isinstance(spec, dict):
+        return
+    advanced = {"anyOf","oneOf","not","if","contains","pattern","patternProperties","uniqueItems",
+                "$ref","$dynamicRef","prefixItems","dependentRequired","unevaluatedProperties"}
+    encoded = json.dumps(spec) if path == "result" else ""
+    if re.search(r'"(?:anyOf|oneOf|not|if)"\s*:', encoded) and not re.search(r'"\$\w*[Rr]ef"', encoded):
+        try:
+            from jsonschema.validators import validator_for
+            validator = validator_for(spec)(spec)
+            issues = list(validator.iter_errors(value))
+        except Exception:
+            pass  # no dependency required, use the subset below
+        else:
+            errors.extend(f"[Check 1] {list(e.path)} violates {e.validator}" for e in issues)
+            return
+    if advanced.intersection(spec):
+        warnings.append(f"[Check 1] Complex schema at {path} requires review")
+    for sub in spec.get("allOf", []):
+        _schema_check(value, sub, errors, warnings, path)
+    t = spec.get("type", "")
+    expected = "|".join(map(str,t)) if isinstance(t, list) else str(t)
+    if not _type_matches(value, expected):
+        errors.append(f"[Check 1] Type mismatch for {path}, expected {expected}")
+        return
+    for allowed in (spec.get("enum"), [spec["const"]] if "const" in spec else None):
+        if isinstance(allowed, list) and not any(value == v and isinstance(value,bool)==isinstance(v,bool) for v in allowed):
+            errors.append(f"[Check 1] Disallowed value for {path}")
+    unit = {list:"Items", str:"Length", dict:"Properties"}.get(type(value))
+    if unit or is_finite_number(value):
+        length = len(value) if unit else value
+        low, high = ("min"+unit, "max"+unit) if unit else ("minimum","maximum")
+        if length < spec.get(low, -math.inf) or length > spec.get(high, math.inf):
+            errors.append(f"[Check 1] {path} violates {low} or {high}")
+    if isinstance(value, list) and "items" in spec:
+        for i, obj in enumerate(value):
+            _schema_check(obj, spec["items"], errors, warnings, f"{path}[{i}]")
+    if isinstance(value, dict):
+        props = spec.get("properties", {})
+        for key in spec.get("required", []):
+            if key not in value:
+                errors.append(f"[Check 1] Missing/empty required key '{key}' at {path}")
+        extra = True if "patternProperties" in spec else spec.get("additionalProperties", True)
+        for k, obj in value.items():
+            _schema_check(obj, props.get(k, extra), errors, warnings, f"{path}.{k}")
 
 def _collect_risks(tables: list[dict[str, Any]]) -> list[str]:
     alerts: list[str] = []
@@ -98,6 +147,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if not isinstance(case_data, dict):
         return _fail_msg(f"missing or non-object case.json: {case_path}")
     case_dir, workdir, warnings = case_path.parent, Path(args.workdir).resolve() if args.workdir else case_path.parent, []
+    try:
+        contract = case_contract(case_data, case_dir)
+    except ValueError as exc:
+        return _fail_msg(str(exc))
     task_file = next((p for p in ([Path(args.task).resolve()] if args.task else []) + [case_dir / "task.md", case_dir.parent / "task.md", workdir / "task.md"] if p.is_file()), None)
     task_excerpt = probe_encoding(task_file.read_bytes())[0][:600].strip() if task_file else ""
     res_cands = (case_dir / "environment" / "resources.yaml", case_dir.parent / "environment" / "resources.yaml", workdir / "environment" / "resources.yaml", workdir.parent / "environment" / "resources.yaml", Path("/app/environment/resources.yaml"), Path("/environment/resources.yaml"))
@@ -120,7 +173,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         else:
             snippet = probe_encoding(fpath.read_bytes())[0][:300].strip() if fpath.is_file() else ""
             {"dictionaries": dictionaries, "constraints": constraints, "docs": docs}[role].append({"path": str(fpath), "exists": fpath.exists(), "excerpt": snippet})
-    payload = {"case_id": str(case_data.get("case_id") or ""), "output_contract": parse_output_contract(case_data.get("output_contract")), "tables": tables, "dictionaries": dictionaries, "constraints_files": constraints, "docs": docs, "risk_alerts": _collect_risks(tables), "task_md_excerpt": task_excerpt, "env": {"python_version": sys.version.split()[0], "resources_yaml_found": res_file is not None, "resources_yaml_path": str(res_file) if res_file else None, "resources_yaml_excerpt": res_excerpt, "packages": detect_scientific_env()}, "warnings": warnings}
+    payload = {"case_id": str(case_data.get("case_id") or ""), "output_contract": contract, "tables": tables, "dictionaries": dictionaries, "constraints_files": constraints, "docs": docs, "risk_alerts": _collect_risks(tables), "task_md_excerpt": task_excerpt, "env": {"python_version": sys.version.split()[0], "resources_yaml_found": res_file is not None, "resources_yaml_path": str(res_file) if res_file else None, "resources_yaml_excerpt": res_excerpt, "packages": detect_scientific_env()}, "warnings": warnings}
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
@@ -146,6 +199,74 @@ def _collect_declared_artifacts(result_data: dict[str, Any], explicit_keys: list
                 items.append((key_name, _resolve_out(s, result_dir, cwd)))
     _walk(result_data, "")
     return items
+
+def _recheck(d, path, errors, warnings):
+    """Check explicit identities only. Allow rounding and skip ambiguous test families."""
+    def compare(key, value, expected, tol=.0015):
+        if is_finite_number(value) and not math.isclose(value, expected, rel_tol=.01, abs_tol=tol):
+            errors.append(f"[Check 5] {path} {key}={value:g}, expected {expected:.8g}")
+    def numbers(*keys):
+        return all(is_finite_number(d.get(k)) for k in keys)
+    method = str(d.get("method",d.get("test",""))).lower().replace("-", "_")
+    raw = d.get("p_value",d.get("p"))
+    alt = str(d.get("alternative",d.get("sidedness","two-sided"))).lower().replace("_","-")
+    if (is_finite_number(raw) and alt in {"two-sided","two sided","two.sided","both"}
+            and not d.get("one_sided") and d.get("tails",2)==2 and not d.get("adjusted")
+            and str(d.get("p_method","")).lower() in {"","t","parametric","student_t"}):
+        stat, df = None, d.get("df")
+        if method in {"paired_t","student_t","welch_t","two_sample_t","one_sample_t","ttest_ind","ttest_rel"}:
+            stat = d.get("statistic",d.get("t_stat"))
+        elif method in {"pearson","pearson_r"} and numbers("n") and d["n"]>2:
+            r = d.get("r",d.get("pearson_r",d.get("statistic")))
+            if is_finite_number(r) and abs(r)<1 and df in (None,d["n"]-2):
+                df = d["n"]-2
+                stat = r*math.sqrt(df/(1-r*r))
+        if is_finite_number(stat) and is_finite_number(df) and df>0:
+            from stat_methods import _t_p_two
+            compare("p",raw,_t_p_two(abs(stat),df),.003)
+    metric = str(d.get("estimate_metric","")).lower()
+    direction = str(d.get("direction","a-b")).lower().replace(" ","").replace("−","-")
+    if direction in {"a-b","b-a"} and not (d.get("adjusted") or d.get("weighted")):
+        sign = 1 if direction=="a-b" else -1
+        if metric in {"mean_diff","mean_difference"} and numbers("mean_a","mean_b"):
+            compare("mean_diff",d.get("estimate"),sign*(d["mean_a"]-d["mean_b"]))
+        if metric=="risk_difference" and numbers("events_a","n_a","events_b","n_b") and min(d["n_a"],d["n_b"])>0:
+            compare(metric,d.get("estimate"),sign*(d["events_a"]/d["n_a"]-d["events_b"]/d["n_b"]))
+        if numbers("a","b","c","d","odds_ratio") and min(d[k] for k in "abcd")>0 and not d.get("correction"):
+            odds = (d["a"]/d["b"])*(d["d"]/d["c"])
+            if odds>0:
+                compare("odds_ratio",d["odds_ratio"],odds if sign==1 else 1/odds)
+    mc = d.get("multiple_comparison",{})
+    mc = mc if isinstance(mc,dict) else {"method":mc}
+    size = mc.get("family_size",d.get("family_size"))
+    rule = str(mc.get("method") or d.get("correction_method","")).lower().replace("-","_")
+    ps, qa = d.get("p_values",d.get("raw_p_values")), d.get("p_adj_values",d.get("adjusted_p_values"))
+    if ps is None:
+        rows = d.get("hypothesis_tests")
+        if not isinstance(rows,list) or not all(isinstance(t,dict) for t in rows):
+            return
+        if size is None and not mc.get("complete",d.get("family_complete",False)):
+            return
+        if len({str(t.get("family_id",t.get("family"))) for t in rows})>1:
+            return
+        methods = {str(t.get("correction_method",rule)).lower().replace("-","_") for t in rows}
+        if len(methods)!=1 or (rule and rule not in methods):
+            return
+        rule = methods.pop()
+        ps,qa = [t.get("p_value",t.get("p")) for t in rows], [t.get("p_adj",t.get("adjusted_p")) for t in rows]
+    if (not isinstance(ps,list) or not isinstance(qa,list) or len(ps)!=len(qa) or size not in (None,len(ps))
+            or mc.get("complete") is False or d.get("family_complete") is False
+            or not all(is_finite_number(x) and 0<=x<=1 for x in ps+qa)):
+        return
+    order = sorted(range(len(ps)),key=ps.__getitem__)
+    if rule not in {"holm","bh","fdr_bh","benjamini_hochberg"}:
+        return
+    holm = rule=="holm"
+    bound = 0. if holm else 1.
+    for rank in (range(len(ps)) if holm else reversed(range(len(ps)))):
+        i = order[rank]
+        bound = max(bound,(len(ps)-rank)*ps[i]) if holm else min(bound,len(ps)*ps[i]/(rank+1))
+        compare(f"{rule} p_adj[{i}]",qa[i],min(1.,bound),.0005*(len(ps)+1))
 
 def _audit_math_node(node: Any, path_str: str, is_success: bool, errors: list[str], warnings: list[str]) -> None:
     if is_success and isinstance(node, float) and not math.isfinite(node):
@@ -173,6 +294,7 @@ def _audit_math_node(node: Any, path_str: str, is_success: bool, errors: list[st
                 errors.append(f"[Check 5] Effect/R2 out of bounds: {fv} at {path_str}.{k}")
         _audit_math_node(v, f"{path_str}.{k}", is_success, errors, warnings)
 
+    _recheck(node, path_str, errors, warnings)
     p_raw = node.get("p_value") if "p_value" in node else node.get("p")
     p_adj = node.get("p_adj") if "p_adj" in node else (node.get("adjusted_p") if "adjusted_p" in node else node.get("p_corrected"))
     if is_finite_number(p_raw) and is_finite_number(p_adj) and float(p_adj) + 1e-9 < float(p_raw):
@@ -261,18 +383,29 @@ def _audit_stats_payload(stats_obj: Any, status: str, input_tables: list[Source]
             uncorr = t.get("p_adj") is None and t.get("adjusted_p") is None and not t.get("correction_method")
             if isinstance(gcnt, int) and not isinstance(gcnt, bool) and gcnt >= 3 and is_two_t and uncorr:
                 errors.append(f"[Check 6] Uncorrected two-sample t-test used for {gcnt} groups at hypothesis_tests[{i}]")
+            if (mname == "none" and t.get("estimate_metric") in {"median_diff","median_paired_diff"}
+                    and is_finite_number(t.get("estimate")) and t.get("p_value") is None and _non_empty(t.get("note"))):
+                warnings.append(f"[Check 6] Descriptive median without inference at hypothesis_tests[{i}]")
+                continue
             if not (has_assump or t.get("assumption_checks")):
                 (errors if is_success else warnings).append(f"[Check 6] Missing assumption_checks for hypothesis_tests[{i}]")
-            if not (has_eff or t.get("effect_size") is not None):
+            direct = is_finite_number(t.get("estimate")) and _non_empty(t.get("estimate_metric"))
+            if not (has_eff or t.get("effect_size") is not None or direct):
                 (errors if is_success else warnings).append(f"[Check 6] Missing effect_size for hypothesis_tests[{i}]")
             if not (has_ci or t.get("ci_low") is not None or t.get("ci") is not None):
-                explained = mname in {"spearman", "wilcoxon_signed_rank", "mann_whitney_u"} and t.get("p_method") in {"exact_permutation_abs", "exact_sign_flip", "exact_label_permutation", "normal_approx"} and _non_empty(t.get("note"))
+                allowed = ({"exact_permutation","exact_inversions","scipy_kendalltau","normal_tie_corrected"}
+                           if mname == "kendall" else {"exact_permutation_abs","exact_sign_flip","exact_label_permutation","normal_approx"})
+                explained = mname in {"kendall","spearman","wilcoxon_signed_rank","mann_whitney_u"} and t.get("p_method") in allowed and _non_empty(t.get("note"))
                 (errors if is_success and not explained else warnings).append(f"[Check 6] Missing confidence interval for hypothesis_tests[{i}]")
+        tests = [t for t in tests if not (isinstance(t,dict) and t.get("method") in {"newcombe_wilson","none"} and t.get("p_value") is None)]
         if len(tests) > 1 and not (has_mc or all(isinstance(t, dict) and (t.get("p_adj") is not None or t.get("adjusted_p") is not None or t.get("correction_method")) for t in tests)):
             (errors if is_success else warnings).append(f"[Check 6] Multiple tests (m={len(tests)}) without multiple_comparison correction")
 
 def _stat_key(key: str) -> bool:
     return key in STATS_KEYS or not {"stats","statistics","statistical"}.isdisjoint(key_words(key))
+
+def _stat_fields(obj):
+    return STAT_FIELDS.intersection(obj) or ("p" in obj and {"method","test","statistic","tau","rho","r"}.intersection(obj))
 
 def _stat_records(key: str, value: Any, origin: str, errors: list[str]) -> list[tuple[str, dict]]:
     """Only statistical keys or recognizable contents establish a statistical role."""
@@ -281,8 +414,20 @@ def _stat_records(key: str, value: Any, origin: str, errors: list[str]) -> list[
     if named and origin and not any((isinstance(v, dict) and v) or
                                     (isinstance(value, list) and is_finite_number(v)) for v in entries):
         errors.append(f"[Check 5] Missing statistical records in {origin}")
-    return [(origin or key, obj) for obj in entries
-            if isinstance(obj, dict) and (named or STAT_FIELDS.intersection(obj))]
+    records = []
+    def visit(obj, label):
+        if isinstance(obj, list):
+            for i, item in enumerate(obj):
+                visit(item, f"{label}[{i}]")
+        elif isinstance(obj, dict):
+            if named or _stat_fields(obj):
+                records.append((label, obj))
+                return  # _audit_math_node will descend from here
+            for k, v in obj.items():
+                if k not in EXCLUDED_KEYS and not k.startswith(EXCLUDED_PREFIXES):
+                    visit(v, f"{label}.{k}")
+    visit(value, origin or key)
+    return records
 
 def cmd_audit(args: argparse.Namespace) -> int:
     """Run read-only Check 1-8 audit on result.json and declared statistical/report artifacts."""
@@ -300,30 +445,34 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return _fail_msg("[Check 1] result.json must be a JSON object.", True)
     if not isinstance(case_data, dict):
         return _fail_msg("[Check 1] case.json must be a JSON object.", True)
-    raw_contract = case_data.get("output_contract")
-    contract = parse_output_contract(raw_contract)
+    try:
+        contract = case_contract(case_data, case_path.parent)
+    except ValueError as exc:
+        return _fail_msg(f"[Check 1] {exc}", True)
+    raw_contract = contract.get("schema", {})
     schema = contract["kind"] == "json_schema"
-    closed = schema and raw_contract.get("additionalProperties") is False and not any(
-        k in raw_contract for k in ("patternProperties", "anyOf", "oneOf", "allOf", "$ref"))
-    if closed:
-        extra = sorted(res_data.keys() - raw_contract.get("properties", {}).keys())
-        if extra:
-            errors.append(f"[Check 1] Undeclared keys in closed contract: {extra}")
+    default = contract["kind"] == "none"
+    closed = raw_contract.get("additionalProperties") is False
+    if schema:
+        try:
+            _schema_check(res_data, raw_contract, errors, warnings)
+        except (TypeError, ValueError, AttributeError) as exc:
+            return _fail_msg(f"[Check 1] Invalid output_contract: {exc}", True)
     exp_cid, got_cid = str(case_data.get("case_id") or ""), str(res_data.get("case_id") or "")
-    if exp_cid and (not closed or "case_id" in res_data) and got_cid != exp_cid:
+    if exp_cid and (default or "case_id" in res_data) and got_cid != exp_cid:
         errors.append(f"[Check 1] case_id mismatch: expected '{exp_cid}', got '{got_cid}'")
     status = str(res_data.get("status") or "").strip()
-    if closed and "status" not in res_data:
-        status = "success"  # apply success checks without inserting a forbidden field
-    elif status not in VALID_STATUSES:
+    status_specs = [part.get("properties", {}).get("status") for part in [raw_contract, *raw_contract.get("allOf", [])] if isinstance(part, dict)]
+    custom = any(isinstance(s,dict) and ("enum" in s or "const" in s) for s in status_specs)
+    if not custom and status not in VALID_STATUSES and ("status" in res_data or default):
         errors.append(f"[Check 1] Invalid status '{status}', must be one of {sorted(VALID_STATUSES)}")
+    if status not in VALID_STATUSES:
+        status = "success"  # custom and omitted labels retain full scientific checks
     if pollution := find_schema_pollution(res_data, raw_contract if schema else None):
         errors.append(f"[Check 1] JSON Schema meta-keywords leaked: {pollution}")
-    fields = list(contract["required_keys"])
+    fields = [] if schema else list(contract["required_keys"])
     if contract["kind"] == "none" and status != "success":
         fields = ["case_id", "status"]
-    if schema:
-        fields.extend(k for k in contract["field_types"] if k in res_data and k not in fields)
     for rk in fields:
         val = res_data.get(rk)
         ok_chg = rk.lower() in ("change_records", "change_log") and isinstance(val, list)
@@ -335,14 +484,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
             target = contract["paths"][rk]
             if not isinstance(val, str) or _resolve_out(val, res_path.parent, cwd) != _resolve_out(target, res_path.parent, cwd):
                 errors.append(f"[Check 1] Wrong path for '{rk}': expected {target}")
-        elif schema and isinstance(val, (list, str, dict)):
-            key = {list:"minItems", str:"minLength", dict:"minProperties"}[type(val)]
-            if len(val) < contract["minima"].get(rk, {}).get(key, 0):
-                errors.append(f"[Check 1] {rk} violates {key}")
     if not closed and "change_records" not in res_data and "change_log" not in res_data:
         warnings.append("[Check 1] Missing 'change_records' audit trail.")
     passes.append("[Check 1] Contract & schema check completed.")
-    if status in ("partial", "needs_review") and not (_non_empty(res_data.get("limits")) or _non_empty(res_data.get("uncertainty"))):
+    if status in ("partial", "needs_review") and (not closed or {"limits","uncertainty"}.intersection(contract["field_types"])) and not (_non_empty(res_data.get("limits")) or _non_empty(res_data.get("uncertainty"))):
         errors.append(f"[Check 7] Status '{status}' requires non-empty 'limits' or 'uncertainty'")
     input_blockers, input_tables = False, []
     for hint, fp in collect_case_files(case_data, case_path.parent, case_path.parent, case_path=case_path):
@@ -370,7 +515,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             stats.extend(nested)
         else:
             root[key] = obj
-    if STAT_FIELDS.intersection(root):
+    if _stat_fields(root):
         stats.append(("result.json", root))
     artifacts = {}
     for key, ap in _collect_declared_artifacts(res_data, contract["explicit_artifact_keys"], res_path.parent, cwd):
@@ -422,7 +567,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if stats:
         passes.append(f"[Check 3-6] Audited {len(stats)} statistical record(s).")
     elif not closed and status == "success" and not (_non_empty(res_data.get("sources")) or _non_empty(res_data.get("reproducibility"))):
-        errors.append("[Check 3] Missing 'sources' or 'reproducibility' provenance.")
+        (errors if default else warnings).append("[Check 3] Missing 'sources' or 'reproducibility' provenance.")
     code = 1 if errors else 0
     print(json.dumps({"exit_code": code, "errors": errors, "warnings": warnings, "passes": passes}, ensure_ascii=False, indent=2))
     return code

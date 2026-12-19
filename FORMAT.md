@@ -6,14 +6,14 @@
 
 ## 一、异构 `output_contract` 适配与命名优先原则
 
-构建 `/app/output/result.json` 前，以原始 `output_contract` 为准，inspect 只辅助提取。遇到引用、条件或组合分支，按原始契约逐项核对：
+优先读取 case.json 的 output_contract 对象或文件路径。缺省时依次查 output_contract_file、output_contract_path、同目录 output_contract.json。inspect 提供字段清单，主结果及辅助文件以原文为准。
 
 1. **四态契约解析规则**：
    - `json_schema`：提取展开后的业务必填键（支持 `required`、`properties`、`allOf` 浅层合并）；仅 required 声明必填，properties 中其他字段可省略。允许空数组或 null 时遵照类型和长度约束。
    - `list`：直接将字符串列表视为 `result.json` 必填字段名。
    - `dict`：提取非元关键字的业务键名及其期望类型/路径。
    - `none`：未显式声明契约时，默认要求 `case_id`、`status`、`statistical_results`、`analysis_report`、`reproducible_analysis`、`sources`、`change_records`。
-2. **Schema**. Do not copy schema definitions into results. Keep business fields such as `items` when the schema declares them. In a closed object, omit undeclared metadata. Check nested rules, references and alternatives against the original contract. The CLI covers basic top-level types, minima and simple closed objects.
+2. **嵌套约束**。required_fields、optional_fields 是字段声明容器。核对对象和数组成员的必填项、可空类型、enum、const 以及封闭字段。题面允许 ok 等状态时遵守该枚举。不要复制 Schema 关键词，保留题面声明的业务字段如 items。复杂分支或引用按原始契约人工复核。
 3. **命名与结构 100% 优先原则**：`output_contract`（及 `task.md` 约定）的键名、路径或内嵌结构拥有 **100% 优先级**（如 `stats_file`、`report_md`、`cleaning_summary`、`plots` 等自定义键，或直接将统计结果字典内嵌在 `result.json` 中）；**仅当 `output_contract` 未规定自定义键名或输出结构时，才回退使用第二节的默认参考 Schema**。
 4. **相对路径与零清空铁律**：相对路径优先相对 `result.json` 所在父目录解析，回退 `cwd`；标量 `0` 与 `False` 均属于有效非空值；已在磁盘真实生成的合法文件，任何情况下严禁清空为 `null` 或 `[]`。
 

@@ -34,7 +34,7 @@ DOC_EXTS = {".md", ".txt", ".yaml", ".yml"}
 DICT_HINTS = ("dict", "schema", "glossary", "metadata", "units", "codebook")
 CONSTRAINT_HINTS = ("constraint", "rule", "workorder", "design", "protocol")
 IGNORED_DIRS = {"output", "out", "work", ".tmp", "__pycache__"}
-EXCLUDED_FILES = {"case.json", "result.json", "statistical_results.json"}
+EXCLUDED_FILES = {"case.json", "result.json", "statistical_results.json", "output_contract.json"}
 
 def is_finite_number(val: Any) -> bool:
     """Return True for finite int/float (excluding bool)."""
@@ -121,12 +121,59 @@ def _is_strict_art_key(key: str) -> bool:
     strict_exact = {"statistical_results", "stats_results", "analysis_results", "analysis_report", "interpretation_report", "reproducible_analysis", "reports", "report_md", "stats_json"}
     return kl in strict_exact or key_words(key)[-1] in {"file","files","path","paths","script","scripts","plot","plots","chart","charts","figure","figures"}
 
+def _contract_path(case, folder):
+    ref = case.get("output_contract")
+    if ref is None:
+        ref = case.get("output_contract_file") or case.get("output_contract_path")
+        if not ref and (folder / "output_contract.json").is_file():
+            ref = "output_contract.json"
+    return (folder / ref).resolve() if isinstance(ref, str) and ref.endswith(".json") and not URL_RE.match(ref) else None
+
+def case_contract(case, folder):
+    path = _contract_path(case, folder)
+    if not path:
+        return parse_output_contract(case.get("output_contract"))
+    try:
+        raw = load_json_sig(path)
+        if isinstance(raw, dict) and "output_contract" in raw:
+            raw = raw["output_contract"]
+        if not isinstance(raw, (list, dict)):
+            raise ValueError("expected a field list or object")
+        return dict(parse_output_contract(raw), source=str(path))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid output_contract {path.name}: {exc}") from exc
+
+def _field_schema(raw):
+    """Normalize field containers before both inspection and validation."""
+    aliases = ("required_fields", "requiredFields", "required_keys", "optional_fields", "optionalFields", "optional_keys")
+    if not any(isinstance(raw.get(k), (dict, list)) for k in aliases + ("field_types","allowed_statuses")):
+        return raw
+    props, required = dict(raw.get("properties", {})), list(raw.get("required", []))
+    for key in (*aliases, "field_types"):
+        fields = raw.get(key, [])
+        if not isinstance(fields, (dict, list)):
+            continue
+        for item in fields:
+            name = item.get("name", item.get("key")) if isinstance(item, dict) else item
+            if not isinstance(name, str) or not name:
+                continue
+            spec = fields[name] if isinstance(fields, dict) else item if isinstance(item, dict) else {}
+            if isinstance(spec, (str, list)):
+                spec = {"type":spec}
+            props[name] = {**props.get(name, {}), **spec} if isinstance(spec, dict) else {}
+            if key.startswith("required") and name not in required:
+                required.append(name)
+    if isinstance(raw.get("allowed_statuses"), list):
+        props.setdefault("status", {})["enum"] = raw["allowed_statuses"]
+    return dict(raw, properties=props, required=required)
+
 def parse_output_contract(raw: Any) -> dict[str, Any]:
     """Parse heterogeneous output_contract (json_schema, list, dict, none)."""
     if isinstance(raw, list):
         keys = [str(k).strip() for k in raw if str(k).strip() and str(k).strip() not in SCHEMA_META_KEYS]
         return {"kind": "list", "required_keys": keys or ["case_id", "status"], "field_types": {}, "explicit_artifact_keys": [k for k in keys if _is_strict_art_key(k)]}
     if isinstance(raw, dict):
+        raw = _field_schema(raw)
         is_schema = any(k in raw for k in ("$schema", "properties", "required", "allOf", "oneOf", "anyOf", "$ref", "$defs", "additionalProperties")) or raw.get("type") == "object"
         if is_schema:
             props: dict[str, Any] = {}
@@ -145,7 +192,8 @@ def parse_output_contract(raw: Any) -> dict[str, Any]:
                 ftypes[k] = "|".join(map(str, t)) if isinstance(t, list) else str(t)
                 minima[k] = {key: spec[key] for key in ("minItems", "minLength", "minProperties") if isinstance(spec.get(key), int)}
             return {"kind": "json_schema", "required_keys": list(dict.fromkeys(req)),
-                    "field_types": ftypes, "minima": minima,
+                    "field_types": ftypes, "minima": minima, "schema":raw,
+                    "optional_keys":[k for k in props if k not in req],
                     "explicit_artifact_keys": [k for k,t in ftypes.items() if "string" in t.split("|") and _is_strict_art_key(k)]}
         keys = [str(k) for k in raw if str(k) not in SCHEMA_META_KEYS]
         types = {"string","str","integer","int","number","float","boolean","bool","object","dict","array","list","null"}
@@ -221,7 +269,8 @@ def collect_case_files(case_data: dict[str, Any], case_dir: Path, workdir: Path,
     _walk(case_data, "")
     if case_dir.is_dir():
         _scan_dir_files(case_dir, TABLE_EXTS, case_res, seen, found)
-    return found
+    contract_path = _contract_path(case_data, case_dir)
+    return [(hint, p) for hint, p in found if p != contract_path]
 
 def classify_role(hint: str, path: Path) -> str:
     """Classify an input file as tables, dictionaries, constraints, or docs."""
